@@ -10,10 +10,12 @@ GraphQL only to read the balance. Modal: the SDK `modal==1.6.3`, outside the pro
 Each provider has the same face for the session: `state()` (armed, busy and what was read),
 `arm(fault, allow_download)`, `disarm()`, `zero()` (one reading: True when nothing runs), `url`.
 """
+import binascii
 import contextlib
 from datetime import datetime, timezone
 from decimal import Decimal
 import base64
+import gzip
 import hashlib
 import hmac
 import json
@@ -22,6 +24,7 @@ import re
 import subprocess
 import sys
 import time
+import zlib
 
 import httpx
 
@@ -307,7 +310,7 @@ def gpu_ok(gpu):
 PIN_ALIGNABLE = ("watchdog_sha256", "watchdog_b64", "env", "workers", "gpu", "flashboot")
 
 
-def pin_checks(ep, volumes, gpus, data_centers, preset=None):
+def pin_checks(ep, volumes, gpus, data_centers, community=None, preset=None):
     """The pins of a RunPod endpoint, {name: bool}, shared by `verify-pins` and every arm (MFL033 S-B2):
     the image and the entrypoint with the watchdog, the type, scaling, FlashBoot and ports of
     `create_body`; the one volume `VOLUME` mounted, the endpoint limited to its data center (Secure
@@ -317,7 +320,10 @@ def pin_checks(ep, volumes, gpus, data_centers, preset=None):
     itself (`pool`); then those of PIN_ALIGNABLE, with the base env and the disarmed `workers`.
     With a GPU preset (MFL023 A3, a dict of `gpu/presets.py`) three invariant pins more, on the facts
     already read: the volume of the preset in its data center, of its class and size (`preset_data_center`,
-    `preset_volume_class`, `preset_volume_size`)."""
+    `preset_volume_class`, `preset_volume_size`). A preset on a global volume (MFL056) has its own pins,
+    `global_pin_checks`, with the reading of the catalogue for the Community Cloud (`community`)."""
+    if is_global(preset):
+        return global_pin_checks(ep, volumes, gpus, data_centers, community, preset)
     base, env, gpu = base_env(), ep.get("env") or {}, ep.get("gpu") or {}
     named = [v for v in volumes if v.get("name") == VOLUME]
     mounted = [m.get("volumeId") for m in (ep.get("mounts") or {}).get("network") or []]
@@ -364,16 +370,272 @@ def preset_pins(volumes, preset):
 
 def invariant_failures(checks):
     """The pins of `checks` that fail and that neither `align` nor an arm can change."""
-    return sorted(k for k, ok in checks.items() if not ok and k not in PIN_ALIGNABLE)
+    return sorted(k for k, ok in checks.items() if not ok and k not in ALIGNABLE)
 
 
-def create_body(name, volume_id, data_center):
-    """`POST /v2/serverless`: born disarmed (workers.max 0), the volume's data center only."""
-    return {"name": name, "type": "LOAD_BALANCER", "image": IMAGE, "entrypoint": ENTRYPOINT,
+def create_body(name, volume_id, data_center, preset=None):
+    """`POST /v2/serverless`: born disarmed (workers.max 0), the volume's data center only; with a preset on a global
+    volume (MFL056) the global volume mounted, the data centers of the preset and the env of `global_env`."""
+    body = {"name": name, "type": "LOAD_BALANCER", "image": IMAGE, "entrypoint": ENTRYPOINT,
             "scaling": {"type": "REQUEST_COUNT", "requestCount": 32}, "workers": workers_block(0),
             "gpu": {"pools": [POOL], "minCudaVersion": CUDA_MIN}, "flashboot": "OFF", "disk": 20,
             "ports": ["8000/http"], "dataCenterIds": [data_center], "mounts": {"network": [{"volumeId": volume_id}]},
             "env": base_env()}
+    if is_global(preset):
+        body.update(entrypoint=GLOBAL_ENTRYPOINT, dataCenterIds=list(preset["data_centers"]),
+                    mounts={"global": [{"volumeId": volume_id}]}, env=global_env(preset))
+    return body
+
+
+# --- RunPod on a global volume (MFL056, plan r3.2 §3-§5, App. C.1, H.3, H.6) --------------------------------
+# The worker starts from `volume_boot.py`, which loads the watchdog unchanged: both travel compressed in the env (the
+# watchdog alone in base64 is 91,012 bytes against a limit of 94,208 for the largest PATCH), each with its SHA-256,
+# and the entrypoint decompresses them with a limit, checks them and starts the module. Only that module touches the
+# volume, under GLOBAL_ROOT; vLLM gets HF_HOME on the disk of the container.
+GLOBAL_ROOT = "/runpod-volume/mdf/v1"
+BOOT = HERE / "volume_boot.py"
+WEIGHTS_MANIFEST = HERE / "data" / "surya-weights.json"
+ZLIB_LIMIT = 1 << 20
+DECODE = ('import os,sys,base64,zlib,hashlib\n'
+          'for z,h,p in (("MDF_WATCHDOG_Z","MDF_WATCHDOG_SHA256","/tmp/mdf-watchdog.py"),'
+          '("MDF_BOOT_Z","MDF_BOOT_SHA256","/tmp/mdf-boot.py")):\n'
+          ' d=zlib.decompressobj(31);b=d.decompress(base64.b64decode(os.environ[z],validate=True),1048576)\n'
+          ' if d.unconsumed_tail or d.unused_data or not d.eof or hashlib.sha256(b).hexdigest()!=os.environ[h]:'
+          'sys.exit(1)\n'
+          ' open(p,"wb").write(b)\n')
+GLOBAL_ENTRYPOINT = ["/bin/sh", "-c", "python3 -c '" + DECODE + "' && exec python3 /tmp/mdf-boot.py"]
+# the keys an arm sets on a global volume: those of today and the data centers admitted at that arm
+GLOBAL_ARM_ENV_KEYS = ARM_ENV_KEYS + ("MDF_DATA_CENTERS",)
+GLOBAL_ALIGNABLE = ("watchdog_sha256", "watchdog_z", "boot_sha256", "boot_z", "env", "workers", "gpu", "flashboot")
+ALIGNABLE = tuple(dict.fromkeys(PIN_ALIGNABLE + GLOBAL_ALIGNABLE))
+CLOUDS = ("SECURE", "COMMUNITY")
+
+
+def is_global(preset):
+    """A RunPod preset on a global volume (`presets.is_global`), never imported from there: no dependency between
+    the two modules but the dict of a preset."""
+    vol = preset.get("volume") if isinstance(preset, dict) else None
+    return isinstance(vol, dict) and preset.get("provider") == "runpod" and vol.get("type") == "global"
+
+
+def boot_bytes():
+    return BOOT.read_bytes()
+
+
+def weights_text():
+    """`MDF_WEIGHTS`: the manifest of the nine files, as the compact JSON of `volume_boot.manifest_text`."""
+    return _sibling("volume_boot").manifest_text(json.loads(WEIGHTS_MANIFEST.read_text()))
+
+
+def weights_sha256():
+    """The SHA-256 of the manifest that the sentinel of the volume holds."""
+    return hashlib.sha256(weights_text().encode("utf-8")).hexdigest()
+
+
+def gzip_b64(data):
+    """Deterministic compression of a module for the env: gzip level 9, `mtime=0`, then base64."""
+    return base64.b64encode(gzip.compress(data, 9, mtime=0)).decode("ascii")
+
+
+def unzip_b64(text, limit=ZLIB_LIMIT):
+    """The bytes of a value of `gzip_b64`, decompressed with `limit` as the entrypoint does; None when the value is
+    not base64, not one gzip stream consumed whole, or over the limit."""
+    if not isinstance(text, str):
+        return None
+    try:
+        d = zlib.decompressobj(31)
+        out = d.decompress(base64.b64decode(text, validate=True), limit)
+    except (binascii.Error, ValueError, zlib.error):
+        return None
+    if d.unconsumed_tail or d.unused_data or not d.eof:
+        return None
+    return out
+
+
+def global_env(preset, fault="", allow_download=False, levers="", data_centers=None):
+    """The env map of an endpoint of `preset` on a global volume (App. C.1): that of `base_env` but `HF_HOME` on the
+    disk of the container, the two modules compressed with their SHA-256, the root of the volume, the manifest, the
+    data centers (`data_centers`, the set admitted by an arm; at rest the list of the preset) and the refused branch.
+    No value is ever empty."""
+    wd, boot = watchdog_bytes(), boot_bytes()
+    dcs = list(preset["data_centers"]) if data_centers is None else list(data_centers)
+    env = {"PORT": "8000", "PORT_HEALTH": "8000", "HEALTH_CHECK_PATH": "/health", "HF_HOME": "/tmp/hf",
+           "HF_HUB_OFFLINE": "1", "TMPDIR": "/tmp", "VLLM_CACHE_ROOT": "/tmp/vllm", "XDG_CACHE_HOME": "/tmp/cache",
+           "RUNPOD_INIT_TIMEOUT": str(init_timeout(allow_download)), "MDF_PROVIDER": "runpod",
+           "MDF_ALLOW_DOWNLOAD": "1" if allow_download else "0",
+           "MDF_WATCHDOG_Z": gzip_b64(wd), "MDF_WATCHDOG_SHA256": hashlib.sha256(wd).hexdigest(),
+           "MDF_BOOT_Z": gzip_b64(boot), "MDF_BOOT_SHA256": hashlib.sha256(boot).hexdigest(),
+           "MDF_VOLUME": GLOBAL_ROOT, "MDF_WEIGHTS": weights_text(), "MDF_REFUSED_WORKER": preset["refused_worker"]}
+    if dcs:
+        env["MDF_DATA_CENTERS"] = ",".join(dcs)
+    if fault:
+        env["MDF_FAULT"] = fault
+    lev = levers_text(levers, "runpod")
+    if lev:
+        env["MDF_LEVERS"] = lev
+    return env
+
+
+def _env_view(env):
+    """The env map without the keys of an arm, the compressed values by their decompressed bytes (a zlib of another
+    version gives other bytes for the same content: SOL, App. C.1)."""
+    return {k: (("z", unzip_b64(v)) if k.endswith("_Z") else v) for k, v in env.items() if k not in GLOBAL_ARM_ENV_KEYS}
+
+
+# --- the receipt of a verified global volume (App. C.5) ---------------------------------------------------
+# Written only by `runpod_endpoint.py verify-volume` after the lines `verify` and `tree` of an admitted worker that
+# mounted the volume after its writes; removed by `populate`, `delete-volume`, a failed verification and the product
+# when a saved log holds `mdf_volume_unverified`, `mdf_volume_corrupt` or `mdf_volume_missing`. A local and dated
+# evidence, not a continuous reading of the volume: the worker checks the volume at every start too.
+RECEIPTS = "volumes"
+RECEIPT_FIELDS = ("volume_id", "volume_name", "manifest_sha256", "caches", "inventory_sha256", "worker", "data_center",
+                  "gpu", "arm_id", "verified_at")
+RECEIPT_MAX = 1 << 16
+
+
+def receipt_path(receipts_dir, preset):
+    return Path(receipts_dir) / (preset["volume"]["name"] + ".json")
+
+
+def write_receipt(receipts_dir, preset, doc):
+    """The receipt of `preset` in `receipts_dir` (created 0700), mode 0600, written whole under a temporary name of
+    the same local directory, then renamed; the fields of RECEIPT_FIELDS only."""
+    import os
+    import tempfile
+    folder = Path(receipts_dir)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    data = json.dumps({k: doc[k] for k in RECEIPT_FIELDS}, sort_keys=True).encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=".receipt-", dir=str(folder))
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, receipt_path(folder, preset))
+    return receipt_path(folder, preset)
+
+
+def remove_receipt(receipts_dir, preset):
+    """Remove the receipt of `preset`; True when one was there."""
+    try:
+        receipt_path(receipts_dir, preset).unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def read_receipt(receipts_dir, preset):
+    """The receipt of `preset`, or None when it is absent, not a private regular file, too large or not its form."""
+    import os
+    import stat
+    path = receipt_path(receipts_dir, preset)
+    try:
+        info = os.lstat(path)
+        if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid()
+                or info.st_size > RECEIPT_MAX):
+            return None
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or set(doc) != set(RECEIPT_FIELDS) or not isinstance(doc.get("caches"), list):
+        return None
+    return doc
+
+
+def receipt_refusal(receipts_dir, preset, volume_id=None):
+    """Why the receipt of `preset` does not let a conversion arm (`gpu_volume_unverified`), or None: absent or not
+    its form, of another volume or another manifest, a cache of the levers of the preset not verified on its
+    content."""
+    doc = read_receipt(receipts_dir, preset)
+    if doc is None:
+        return "no valid verification of the volume %s" % preset["volume"]["name"]
+    if doc["volume_name"] != preset["volume"]["name"]:
+        return "the verification is of another volume"
+    if volume_id is not None and doc["volume_id"] != volume_id:
+        return "the verification is of another volume than the one mounted"
+    if doc["manifest_sha256"] != weights_sha256():
+        return "the verification is of another manifest"
+    missing = [sha for sha in preset["levers"]["compile_cache"] if sha not in doc["caches"]]
+    if missing:
+        return "a compile cache of the preset was not verified on its content"
+    return None
+
+
+def catalog_listed(reading):
+    """The data centers that a reading of `/catalog/gpus` with AVAILABILITY lists for a GPU of the pool, as a set;
+    None when the reading is not a list, has no GPU of the pool or has a field of an unexpected form."""
+    if not isinstance(reading, list):
+        return None
+    pool = [g for g in reading if isinstance(g, dict) and g.get("pool") == POOL]
+    if not pool:
+        return None
+    out = set()
+    for g in pool:
+        dcs = g.get("dataCenters")
+        if dcs is None:
+            continue
+        if not isinstance(dcs, list):
+            return None
+        for d in dcs:
+            if not isinstance(d, dict) or not isinstance(d.get("id"), str) or not d["id"]:
+                return None
+            out.add(d["id"])
+    return out
+
+
+def admitted_set(preset, secure, community):
+    """The data centers admitted at an arm (H.6): the list of the preset, restricted to those the catalogue lists for
+    the pool with `cloud=SECURE`, less those it lists with `cloud=COMMUNITY`, in the order of the list. An inference
+    valid for the reading that made it, not a certification of the cloud. `complete` False when a reading is missing
+    or of another form: then nothing is admitted."""
+    listed = list(preset["data_centers"])
+    s, c = catalog_listed(secure), catalog_listed(community)
+    if s is None or c is None:
+        return {"complete": False, "admitted": [], "community": [], "unknown": listed}
+    return {"complete": True, "admitted": [d for d in listed if d in s and d not in c],
+            "community": [d for d in listed if d in c], "unknown": [d for d in listed if d not in s and d not in c]}
+
+
+def global_pin_checks(ep, volumes, gpus, data_centers, community, preset):
+    """The pins of an endpoint of `preset` on a global volume (App. C.1, H.3): those of the endpoint of today with
+    the entrypoint of the boot module; the one global volume of the name of the preset mounted alone; the data
+    centers of the preset; every GPU of the pool `secure`, both readings of the catalogue complete and at least one
+    data center admitted; the compressed modules by their content and the base env of the preset."""
+    base, env, gpu = global_env(preset), ep.get("env") or {}, ep.get("gpu") or {}
+    named = [v for v in volumes if isinstance(v, dict) and v.get("name") == preset["volume"]["name"]]
+    mounts = ep.get("mounts") or {}
+    mounted = [m.get("volumeId") for m in mounts.get("global") or [] if isinstance(m, dict)]
+    pool = [g for g in gpus or [] if isinstance(g, dict) and g.get("pool") == POOL]
+    try:
+        prices = [Decimal(str((g.get("price") or {})["serverless"])) for g in pool]
+    except (KeyError, TypeError, ArithmeticError):
+        prices = []
+    adm = admitted_set(preset, gpus, community)
+    listed = list(ep.get("dataCenterIds") or [])
+    return {
+        "image": ep.get("image") == IMAGE,
+        "entrypoint": ep.get("entrypoint") == GLOBAL_ENTRYPOINT,
+        "type": ep.get("type") == "LOAD_BALANCER",
+        "scaling": ep.get("scaling") == {"type": "REQUEST_COUNT", "requestCount": 32},
+        "flashboot": ep.get("flashboot") == "OFF",
+        "ports": ep.get("ports") == ["8000/http"],
+        "volume": (len(named) == 1 and mounted == [named[0].get("id")] and not (mounts.get("network") or [])
+                   and not ep.get("networkVolumes")),
+        "data_centers": len(listed) == len(preset["data_centers"]) and set(listed) == set(preset["data_centers"]),
+        "secure": bool(pool) and all(g.get("secure") is True for g in pool) and adm["complete"] and bool(adm["admitted"]),
+        "rate": bool(prices) and len(prices) == len(pool) and max(prices) <= RUNPOD_MAX_USD_PER_H,
+        "pool": (gpu.get("pools") == [POOL] and not gpu.get("excludedTypes") and gpu.get("count", 1) == 1
+                 and not gpu.get("allowedCudaVersions")),
+        "watchdog_sha256": env.get("MDF_WATCHDOG_SHA256") == base["MDF_WATCHDOG_SHA256"],
+        "watchdog_z": unzip_b64(env.get("MDF_WATCHDOG_Z")) == watchdog_bytes(),
+        "boot_sha256": env.get("MDF_BOOT_SHA256") == base["MDF_BOOT_SHA256"],
+        "boot_z": unzip_b64(env.get("MDF_BOOT_Z")) == boot_bytes(),
+        "env": _env_view(env) == _env_view(base),
+        "workers": ep.get("workers") == workers_block(0),
+        "gpu": gpu_ok(gpu),
+        "preset_volume": len(named) == 1,
+    }
 
 
 class RunPod:
@@ -381,9 +643,10 @@ class RunPod:
 
     provider = "runpod"
 
-    def __init__(self, key, name=None, transport=None, clock=time.time, sleep=time.sleep):
+    def __init__(self, key, name=None, transport=None, clock=time.time, sleep=time.sleep, preset=None):
         self._key = key
         self.name = name
+        self.preset = preset                   # MFL056: the GPU preset of the endpoint, for its volumes and pins
         self.clock, self.sleep = clock, sleep
         self._transport = transport
         self.http = self._client(httpx.Timeout(30.0, connect=10.0))
@@ -462,22 +725,46 @@ class RunPod:
     def url(self):
         return "https://%s.api.runpod.ai" % self.endpoint()["id"]
 
-    def volumes(self):
+    def volumes(self, preset=None):
+        """The volumes of the profile of `preset` (else of the provider's): network volumes, or the global volumes
+        of a preset on a global volume (MFL056), every page."""
+        if is_global(preset if preset is not None else self.preset):
+            out, cursor = [], None
+            for _ in range(50):
+                page = self.call("GET", "/global-volumes", params={"cursor": cursor} if cursor else None)
+                out += page.get("globalVolumes") or []
+                pag = page.get("pagination") or {}
+                if not pag.get("hasNextPage"):
+                    return out
+                cursor = pag.get("nextCursor")
+            raise ProviderError("RunPod: too many global volumes")
         return self.call("GET", "/network-volumes").get("networkVolumes") or []
+
+    def catalog_gpus(self, cloud):
+        """`GET /catalog/gpus` with the availability of Serverless in `cloud` (SECURE or COMMUNITY): the list as read,
+        or None when the answer has none (MFL056, H.6)."""
+        return self.call("GET", "/catalog/gpus", params={"include": "AVAILABILITY", "product": "SERVERLESS",
+                                                         "cloud": cloud}).get("gpus")
 
     def workers(self):
         return self.call("GET", "/serverless/%s/workers" % self.endpoint()["id"])
 
-    def pin_facts(self):
-        """(volumes, GPUs, data centers) of the catalog that `pin_checks` reads."""
-        return (self.volumes(), self.call("GET", "/catalog/gpus").get("gpus") or [],
+    def pin_facts(self, preset=None):
+        """(volumes, GPUs, data centers) of the catalog that `pin_checks` reads; with a preset on a global volume
+        (MFL056) the global volumes, the GPUs with the availability in the Secure Cloud, the data centers and the GPUs
+        with the availability in the Community Cloud."""
+        preset = preset if preset is not None else self.preset
+        if is_global(preset):
+            return (self.volumes(preset), self.catalog_gpus("SECURE"),
+                    self.call("GET", "/catalog/datacenters").get("dataCenters") or [], self.catalog_gpus("COMMUNITY"))
+        return (self.volumes(preset), self.call("GET", "/catalog/gpus").get("gpus") or [],
                 self.call("GET", "/catalog/datacenters").get("dataCenters") or [])
 
     def pins(self, ep=None):
         """`pin_checks` of the endpoint (read again unless given) and the facts it read."""
         ep = self.endpoint(refresh=True) if ep is None else ep
         facts = self.pin_facts()
-        return pin_checks(ep, *facts), facts
+        return pin_checks(ep, *facts, preset=self.preset), facts
 
     def pin_refusal(self):
         """The invariant pins that fail, read now (the session asks before its arm row), or []."""
@@ -506,7 +793,9 @@ class RunPod:
         """`workers.max = 1` with the env map when it changes (MFL033 S-B2): only on an endpoint whose
         invariant pins hold, checked on the same reading before the PATCH and again on the read-back.
         `deadline`: the term T of the session (epoch seconds), for every call of the arm (S-B4).
-        `preset`: the GPU preset of the endpoint (MFL023 A3), whose pins join the invariant ones."""
+        `preset`: the GPU preset of the endpoint (MFL023 A3), whose pins join the invariant ones; on a global volume
+        (MFL056) its own pins, and `MDF_DATA_CENTERS` the data centers admitted by the readings of this arm, which the
+        outcome names with those left out."""
         self._deadline = deadline
         try:
             return self._arm(fault, allow_download, levers, preset)
@@ -514,15 +803,20 @@ class RunPod:
             self._deadline = None
 
     def _arm(self, fault, allow_download, levers, preset=None):
+        preset = preset if preset is not None else self.preset
         ep = self.endpoint(refresh=True)
-        facts = self.pin_facts()
+        facts = self.pin_facts(preset)
         failed = invariant_failures(pin_checks(ep, *facts, preset=preset))
         if failed:
             raise ProviderError("RunPod: the endpoint is outside its pins (%s): no arm; align cannot change them, "
                                 "see verify-pins" % ", ".join(failed))
         workers = workers_block(1, allow_download)
         body = {"workers": workers}
-        env = base_env(fault, allow_download, levers)
+        adm = admitted_set(preset, facts[1], facts[3]) if is_global(preset) else None
+        if adm is not None:
+            env = global_env(preset, fault, allow_download, levers, data_centers=adm["admitted"])
+        else:
+            env = base_env(fault, allow_download, levers)
         if ep.get("env") != env:
             body["env"] = env                       # the complete map, only when it changes (r4 §5.2)
         if not gpu_ok(ep.get("gpu")):
@@ -536,8 +830,11 @@ class RunPod:
         if (ep.get("workers") != workers or ep.get("env") != env or not gpu_ok(ep.get("gpu"))
                 or ep.get("flashboot") != flash or invariant_failures(pin_checks(ep, *facts, preset=preset))):
             raise ProviderError("RunPod: the endpoint read back differs from the arm")
-        return {"env_changed": "env" in body, "gpu_changed": "gpu" in body, "flashboot": flash,
+        info = {"env_changed": "env" in body, "gpu_changed": "gpu" in body, "flashboot": flash,
                 "flashboot_changed": "flashboot" in body}
+        if adm is not None:
+            info["data_centers"] = {k: adm[k] for k in ("admitted", "community", "unknown")}
+        return info
 
     def restore_flashboot(self):
         """MFL045 c3 (plan r2 §6, A7): FlashBoot back to OFF, its value at rest, with a PATCH of its own (the disarm
@@ -890,9 +1187,9 @@ def _field(row, *names):
     return None
 
 
-def make(provider, name, env_file, runner=subprocess.run, transport=None):
+def make(provider, name, env_file, runner=subprocess.run, transport=None, preset=None):
     if provider == "runpod":
-        return RunPod(read_key(env_file, "RUNPOD_API_KEY"), name, transport=transport)
+        return RunPod(read_key(env_file, "RUNPOD_API_KEY"), name, transport=transport, preset=preset)
     if provider == "modal":
         return Modal(name, runner=runner, env_file=env_file)
     raise ProviderError("provider runpod or modal")

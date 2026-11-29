@@ -138,8 +138,9 @@ class RunPod(Adapter):
                        health_of(workers))
 
     def verify_pins(self, preset):
+        # MFL056: the facts of the profile of the preset (a global volume reads its volumes and both clouds)
         failed = providers.invariant_failures(providers.pin_checks(self.prov.endpoint(refresh=True),
-                                                                   *self.prov.pin_facts(), preset=preset))
+                                                                   *self.prov.pin_facts(preset), preset=preset))
         if failed:
             raise providers.ProviderError("RunPod: the endpoint is outside its pins (%s)" % ", ".join(failed),
                                           op="runpod.pins")

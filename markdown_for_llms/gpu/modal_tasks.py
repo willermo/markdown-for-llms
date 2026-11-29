@@ -360,7 +360,7 @@ class Tasks:
                     w.read(no_restart=no_restart)
                     fresh[0] = now
                 except pv.ProviderError as exc:
-                    read_errors.append(str(exc)[:200])
+                    read_errors.append(pv.closed(exc))
                 except dv.Violation as exc:
                     return str(exc)
             try:
@@ -503,7 +503,7 @@ class Tasks:
         try:
             _, count = w.read(no_restart=True)
         except pv.ProviderError as exc:
-            read_errors.append(str(exc)[:200])
+            read_errors.append(pv.closed(exc))
             return None
         except dv.Violation as exc:
             return str(exc)
@@ -555,7 +555,7 @@ class Tasks:
         try:
             rows = self.modal.inputs(since)
         except pv.ProviderError as exc:
-            return {"since": round(since, 3), "error": str(exc)[:200]}
+            return {"since": round(since, 3), "error": pv.closed(exc)}
 
         def brief(r):
             return {k: r.get(k) for k in ("enqueued_at", "started_at", "execution_time_seconds", "status")}
@@ -620,7 +620,7 @@ class Tasks:
                     try:
                         w.read(no_restart=True)
                     except pv.ProviderError as exc:
-                        read_errors.append(str(exc)[:200])
+                        read_errors.append(pv.closed(exc))
                     self.sleep(10)
             except dv.Violation as exc:
                 violation = str(exc)
@@ -781,8 +781,11 @@ class Tasks:
         try:
             self.modal.disarm()
             return dv.Watch(self.modal, self.clock, self.sleep, max_total=10).until_zero(pv.ZERO_STOP_S)
-        except (dv.Violation, pv.ProviderError) as exc:
+        except dv.Violation as exc:
             out({"stop": "no zero after the driver", "detail": str(exc)})
+            return None
+        except pv.ProviderError as exc:                              # MFL050 (f): its closed fields
+            out({"stop": "no zero after the driver", "error": pv.closed(exc)})
             return None
 
     def observe(self):
@@ -954,8 +957,11 @@ def main(argv=None, **inject):
               "fault-test": t.fault_test, "observe": t.observe, "fault-e": t.fault_e, "hold": t.hold_command,
               "convert-refused": t.convert_refused_command}[a.cmd]
         return dv.run_driver(fn, t.live, out)                 # SIGINT and SIGTERM: the result so far (c7.13)
-    except (pv.ProviderError, servers.EngineError) as exc:
-        out({"code": "provider_error", "detail": str(exc)})
+    except pv.ProviderError as exc:                                  # MFL050 (f): its closed fields
+        out(dict({"code": "provider_error"}, **pv.closed(exc)))
+        return 4
+    except servers.EngineError as exc:
+        out({"code": "provider_error", "error": exc.code.value})
         return 4
 
 

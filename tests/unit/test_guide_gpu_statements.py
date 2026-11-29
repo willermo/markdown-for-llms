@@ -44,3 +44,30 @@ def test_the_keys_of_the_gpu_sessions_in_env_example():
     assert "The worker and the `mdf` tool read a key by name from this file each time they use it" in text
     assert "no key is ever in the environment of a container" in text
     assert "`make up` gives this file mode 0600; a link, or a file of another user, is refused" in text
+
+
+CONTAINERS = ROOT / "docs" / "how-to" / "run-in-containers.md"
+
+
+def test_the_presets_on_a_global_volume_in_the_guides_and_env_example():
+    """MFL056 (App. E.1, E.3): the experimental and designed statuses, the commands of make, the verification before a
+    conversion, the delete of a global volume never automatic, and the 15 days of RunPod; the old statements gone."""
+    env = one_line(ENV_EXAMPLE)
+    assert "or experimental, never a superseded or a designed one" in env
+    assert "experimental runpod-serverless-global (RunPod on a global volume" in env
+    assert "only supported presets on a network volume" not in env
+    guide = one_line(GUIDE)
+    for line in ('`make runpod ARGS="…"` for `runpod_endpoint.py` and `make runpod-session ARGS="…"` for `session.py`',
+                 "a designed preset was never run and cannot be enabled (`gpu_preset_unverified`)",
+                 "it never lists the templates and never touches a volume",
+                 "a global volume until `delete-volume --preset NAME --confirm VOLUME`",
+                 "A preset on a global volume also needs a valid verification of its volume (`gpu_volume_unverified`",
+                 "and so does `session.py run --preset NAME`"):
+        assert line in guide, line
+    assert "a preset on a global volume is refused (`gpu_volume_unsupported`)" not in guide
+    containers = one_line(CONTAINERS)
+    assert "## The RunPod presets on a global volume (experimental)" in CONTAINERS.read_text()
+    for line in ("The caps first.", "--allow-download --levers compile-cache-populate -- populate",
+                 "-- verify-volume", "RunPod deletes a global volume 15 days after the balance of the account reaches "
+                 "zero.", "`worker_outside_data_centers`", 'make runpod-session ARGS="disarm --name N"'):
+        assert line in containers, line

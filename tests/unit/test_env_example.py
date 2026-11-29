@@ -50,6 +50,16 @@ EXCLUDED = {
     "MDF_UPSTREAM_PORT": "the container of the endpoint: the port of vLLM behind the watchdog",
     "MDF_WATCHDOG_B64": "the container of the RunPod endpoint: the watchdog itself, set by runpod_endpoint.py",
     "MDF_WATCHDOG_SHA256": "the container of the RunPod endpoint: the SHA-256 of the watchdog",
+    # MFL056: the container of an endpoint of a RunPod preset on a global volume (`gpu/volume_boot.py`, BOOT_ENV),
+    # set by gpu/providers.global_env at the creation and at the arm, never by the user and never on this machine
+    "MDF_WATCHDOG_Z": "the container of a RunPod endpoint on a global volume: the watchdog, compressed",
+    "MDF_BOOT_Z": "the container of a RunPod endpoint on a global volume: the boot module, compressed",
+    "MDF_BOOT_SHA256": "the container of a RunPod endpoint on a global volume: the SHA-256 of the boot module",
+    "MDF_VOLUME": "the container of a RunPod endpoint on a global volume: the root of the volume of the boot module",
+    "MDF_WEIGHTS": "the container of a RunPod endpoint on a global volume: the manifest of the weights",
+    "MDF_DATA_CENTERS": "the container of a RunPod endpoint on a global volume: the data centers admitted at the arm",
+    "MDF_REFUSED_WORKER": "the container of a RunPod endpoint on a global volume: exit or stay when refused",
+    "RUNPOD_DC_ID": "the container of a RunPod worker: its data center, set by RunPod, read by the gate",
     "PORT": "the container of the endpoint: the port of the watchdog's proxy",
     "HF_HOME": "the container of the endpoint: the weights on the volume",
     "VLLM_CACHE_ROOT": "the container of the endpoint: the cache of vLLM and of torch.compile",
@@ -125,6 +135,9 @@ DYNAMIC = {
                                               "self.environ.get(serverspend.SESSION_ENV)": SESSION},
     "markdown_for_llms/gpu/watchdog.py": {"env.get('MDF_' + key.upper())": _watchdog_names,
                                           "env['MDF_' + key.upper()]": _watchdog_names},
+    # MFL056: the variables of the bootstrap of a worker on a global volume, read and removed from its environment
+    "markdown_for_llms/gpu/volume_boot.py": {"environ.pop(k, None)": lambda: sorted(
+        _constant("markdown_for_llms.gpu.volume_boot", "BOOT_ENV")())},
 }
 
 

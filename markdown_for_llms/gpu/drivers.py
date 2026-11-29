@@ -365,7 +365,7 @@ class Watch:
     Two workers RUNNING at once are always a violation."""
 
     def __init__(self, prov, clock=time.time, sleep=time.sleep, max_total=1, data_centers=None, after_read=None,
-                 extra_ok=False, judge=None, on_fact=None, tolerate=()):
+                 extra_ok=False, judge=None, on_fact=None, tolerate=(), describe=None):
         self.prov, self.clock, self.sleep, self.max_total = prov, clock, sleep, max_total
         self.data_centers = data_centers           # the data centers allowed to a worker (N4b §2), or None
         self.after_read = after_read
@@ -377,6 +377,9 @@ class Watch:
         self.zero_t = None                         # c7.20: the zero Z1 of the phase (clock)
         self.quiet = []                            # MFL045 c3: the closed intervals of quiet, (from, to) of the clock
         self.tolerate, self.read_errors = tuple(tolerate), []
+        # MFL050 (f): a failed reading is recorded by its closed fields (`providers.closed`, passed by the callers: this
+        # module does not import `providers`), never by str() of the error; without `describe`, by its class alone
+        self.describe = describe or (lambda exc: {"class": type(exc).__name__})
         self.why_not_zero = None
 
     def fact(self, kind, key=None, **detail):
@@ -506,7 +509,7 @@ class Watch:
             try:
                 s, count = self.read(**criteria)
             except self.tolerate as exc:
-                self.read_errors.append(str(exc)[:200])
+                self.read_errors.append(self.describe(exc))
                 s = count = None
             if s is not None:
                 if self.extra_ok:
@@ -540,7 +543,7 @@ class Watch:
             try:
                 self.read(**criteria)
             except self.tolerate as exc:
-                self.read_errors.append(str(exc)[:200])
+                self.read_errors.append(self.describe(exc))
             self.sleep(every)
         return len(self.readings)
 

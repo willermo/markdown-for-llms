@@ -32,6 +32,19 @@
 #                           policy of the services stays as it is: a service that leaves with an error is started
 #                           again, and this is how `make up` and `make status` say so.
 #
+#   gpu_env_ready FILE      MFL056, the targets of the rented GPUs (`make runpod`, `make runpod-session`,
+#                           `make run-tool`): FILE checked on its current path before `compose_environment` reads it
+#                           and before each `compose run` mounts it (`env_state`): ok and mode pass, without a chmod (a
+#                           file not private is refused by the reader in the container, with its closed code); missing,
+#                           link, type and owner stop with the reason
+#   gpu_drivers_ready       the launcher of the product is running (`make up` first, as for `make bench`); fails with
+#                           "run make up"
+#   gpu_data_id             the git ids (`git hash-object`) of the presets and of the manifest of the weights of this
+#                           checkout, joined by a comma: the image checks them against its own (`gpu/driver_entry.py`)
+#   run_tool_dirs DIR TOOL  a tool of a run: DIR a directory under temp/ of this checkout, not a link, of the user;
+#                           TOOL a file of DIR/tools (or `tests`, the folder of their tests); sets mdf_tool_dir (DIR/tools)
+#                           and mdf_tool_out (DIR/live, made 0700) as absolute paths; fails with the reason
+#
 # The link is checked here, on the host: inside a container the mounted file is already resolved, and the reader
 # of the keys (`engine/envfile.py`, O_NOFOLLOW) could not see it. Limit: between this check and the mount a
 # process of the same user can replace the file; it is the trust in the processes of the same user the product
@@ -248,4 +261,133 @@ restart_report() {
     echo "$1: started again by Docker $2 times (now ${3:-unknown}); the last error line of its log: ${mdf_last:-(no log)}"
   done
   [ "$mdf_restarted" -eq 0 ]
+}
+
+gpu_env_ready() {
+  case "$(env_state "$1")" in
+    ok|mode) return 0 ;;
+    missing) echo "no $1: cp .env.example .env, then make up" >&2 ;;
+    link) echo "$1 is a link: the env file is a regular file (its keys are read where it is)" >&2 ;;
+    type) echo "$1 is not a regular file" >&2 ;;
+    owner) echo "$1 belongs to another user" >&2 ;;
+  esac
+  return 1
+}
+
+gpu_drivers_ready() {
+  [ -n "$(docker compose --env-file /dev/null --profile tools ps --status running -q launcher 2> /dev/null)" ] \
+    || { echo "the product is not running: run make up" >&2; return 1; }
+}
+
+drivers_state() {
+  # One reading of the state of the container $1 into mdf_state: its `.State.Status`; `absent` only when the daemon
+  # answers that no such container exists (Docker 29.10: exit 1 and «error: no such object: NAME» on stderr, the same
+  # exit code as a failure, so the text decides; checks/inspect-absent-host.txt of MFL056); empty when the reading
+  # failed (the daemon, its connection), with the last line of the failure in mdf_state_error.
+  mdf_state_error=""
+  if mdf_out=$(docker inspect --format '{{.State.Status}}' "$1" 2>&1); then
+    mdf_state=$(printf '%s\n' "$mdf_out" | tail -n 1)
+    return 0
+  fi
+  mdf_low=$(printf '%s' "$mdf_out" | tr '[:upper:]' '[:lower:]')
+  mdf_lname=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case "$mdf_low" in
+    *"no such object: $mdf_lname"*|*"no such container: $mdf_lname"*) mdf_state=absent ;;
+    *) mdf_state=""
+       mdf_state_error=$(printf '%s\n' "$mdf_out" | grep -v '^[[:space:]]*$' | tail -n 1 | cut -c1-300) ;;
+  esac
+}
+
+drivers_state_read() {
+  # The state of the container $1 (drivers_state), read again while the reading fails: at most 5 readings, 1 s apart.
+  mdf_try=1
+  drivers_state "$1"
+  while [ -z "$mdf_state" ] && [ "$mdf_try" -lt 5 ]; do
+    sleep 1; mdf_try=$((mdf_try + 1)); drivers_state "$1"
+  done
+}
+
+drivers_run() {
+  # MFL056 (H.8 (j), found false on 28/11 on Docker Engine 29 and compose 5.8): `docker compose run -T` does not forward
+  # SIGINT or SIGTERM to its command: the client leaves with 130 and the container goes on. So the container gets a name
+  # of its own; when this shell gets SIGINT or SIGTERM, or the client ends while the container still runs (a Ctrl+C
+  # reaches the client too), the client is closed first, so that it creates and starts nothing more (CARBON CNB-1: a
+  # signal while it still creates or starts the container); then the state of the container decides: `running`, the
+  # signal (SIGTERM when none came here) goes to it with `docker kill --signal` and its output is followed to its end,
+  # the `finally` of a session within its stop_grace_period, then its removal (`--rm`); `created` (never started, so
+  # `--rm` never removes it), `exited` or `dead`, `docker rm -f`; no container, nothing. A reading of the state that
+  # fails is not an absence (DELTA-N2, `drivers_state`): it is read again for a few seconds; a state still unknown
+  # gets the signal, the wait for its end and `docker rm -f` all the same, and an end that cannot be attested is said
+  # on stderr. The disarm stays with the session.
+  mdf_run_name="${COMPOSE_PROJECT_NAME}-drivers-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+  mdf_signal=""
+  trap 'mdf_signal=TERM' TERM
+  trap 'mdf_signal=INT' INT
+  docker compose --env-file /dev/null --profile tools run --rm -T --no-deps --name "$mdf_run_name" "$@" &
+  mdf_run_pid=$!
+  mdf_run_code=0
+  wait "$mdf_run_pid" || mdf_run_code=$?
+  if [ -n "$mdf_signal" ] || [ "$(docker inspect --format '{{.State.Running}}' "$mdf_run_name" 2> /dev/null)" = true ]; then
+    mdf_since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    kill -s TERM "$mdf_run_pid" 2> /dev/null || true     # 1. the client: it creates and starts nothing more
+    wait "$mdf_run_pid" 2> /dev/null || true
+    drivers_state_read "$mdf_run_name"
+    case "$mdf_state" in
+      running)
+        docker kill --signal "${mdf_signal:-TERM}" "$mdf_run_name" > /dev/null 2>&1 || true
+        docker logs -f --since "$mdf_since" "$mdf_run_name" 2>&1 || true
+        mdf_n=0                                  # the end of its process, then its removal by the daemon
+        while [ -n "$(docker ps -a -q --filter "name=^${mdf_run_name}\$" 2> /dev/null)" ] && [ "$mdf_n" -lt 60 ]; do
+          sleep 1; mdf_n=$((mdf_n + 1))
+        done ;;
+      created|exited|dead) docker rm -f "$mdf_run_name" > /dev/null 2>&1 || true ;;
+      "")                                        # the reading failed: not an absence, so as for `running`
+        echo "drivers: the state of $mdf_run_name cannot be read (${mdf_state_error:-no answer}): the signal and" \
+          "its removal are tried all the same" >&2
+        docker kill --signal "${mdf_signal:-TERM}" "$mdf_run_name" > /dev/null 2>&1 || true
+        docker logs -f --since "$mdf_since" "$mdf_run_name" 2>&1 || true
+        mdf_n=0
+        drivers_state_read "$mdf_run_name"
+        while [ "$mdf_state" = running ] && [ "$mdf_n" -lt 60 ]; do
+          sleep 1; mdf_n=$((mdf_n + 1)); drivers_state_read "$mdf_run_name"
+        done
+        case "$mdf_state" in                     # never a forced removal of a session still in its `finally`
+          created|exited|dead|"") docker rm -f "$mdf_run_name" > /dev/null 2>&1 || true
+            drivers_state_read "$mdf_run_name" ;;
+        esac
+        [ "$mdf_state" = absent ] || echo "drivers: the end of $mdf_run_name is not attested (state:" \
+          "${mdf_state:-unreadable}${mdf_state_error:+, $mdf_state_error}): check it with docker ps -a --filter" \
+          "name=$mdf_run_name; the disarm stays with the session" >&2 ;;
+    esac
+    mdf_run_code=130
+  fi
+  trap - INT TERM
+  return "$mdf_run_code"
+}
+
+gpu_data_id() {
+  mdf_a=$(git hash-object markdown_for_llms/gpu/data/presets.json) || return 1
+  mdf_b=$(git hash-object markdown_for_llms/gpu/data/surya-weights.json) || return 1
+  printf '%s,%s\n' "$mdf_a" "$mdf_b"
+}
+
+run_tool_dirs() {
+  case "$1" in
+    temp/*) ;;
+    *) echo "DIR is a directory under temp/ of this checkout (DIR=temp/<run>)" >&2; return 1 ;;
+  esac
+  case "$1" in *..*) echo "DIR has no .. in it" >&2; return 1 ;; esac
+  if [ -L "$1" ] || [ ! -d "$1" ] || [ ! -O "$1" ]; then
+    echo "$1 is not a directory of yours (or it is a link)" >&2; return 1
+  fi
+  if [ -L "$1/tools" ] || [ ! -d "$1/tools" ]; then echo "$1/tools is not a directory" >&2; return 1; fi
+  case "$2" in
+    tests) if [ -L "$1/tools/tests" ] || [ ! -d "$1/tools/tests" ]; then echo "$1/tools/tests is not a directory" >&2; return 1; fi ;;
+    ""|*/*|.*) echo "TOOL is the name of a file of $1/tools" >&2; return 1 ;;
+    *) if [ -L "$1/tools/$2" ] || [ ! -f "$1/tools/$2" ]; then echo "$1/tools/$2 is not a file" >&2; return 1; fi ;;
+  esac
+  [ -e "$1/live" ] || (umask 077; mkdir -p "$1/live")
+  if [ -L "$1/live" ] || [ ! -d "$1/live" ] || [ ! -O "$1/live" ]; then echo "$1/live is not a directory of yours" >&2; return 1; fi
+  mdf_tool_dir=$(cd "$1/tools" && pwd -P) || return 1
+  mdf_tool_out=$(cd "$1/live" && pwd -P) || return 1
 }

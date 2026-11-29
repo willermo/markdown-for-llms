@@ -18,7 +18,7 @@ from markdown_for_llms.api import create_app
 from markdown_for_llms.engine import routes
 from markdown_for_llms.engine.codes import Code, EngineError
 from markdown_for_llms.services import Refused, Service
-from markdown_for_llms.settings import Settings
+from markdown_for_llms.settings import ConfigurationError, Settings
 from markdown_for_llms.worker import Worker, engine_request
 
 CONNECTS = []
@@ -163,6 +163,95 @@ class TestTheArchive(Instance):
         bare = client.post("/api/v1/runs?route=marker-server&server_mode=balanced&gpu_preset=modal-base"
                            "&transit_confirmed=true", content=PDF, headers=headers)
         self.assertEqual(bare.status_code, 202, bare.text)                # the options without a preset name
+
+
+GLOBAL = "runpod-serverless-global"                       # experimental since the commit of data of MFL056 M6
+WIDE = "runpod-serverless-global-wide"                    # designed: never run live
+LISTED = dict(ENABLED, gpu_presets=ENABLED["gpu_presets"] + "," + GLOBAL)
+GLOBAL_GPU = dict(GPU, gpu_preset=GLOBAL)
+
+
+class TestTheGlobalPresetInTheProduct(Instance):
+    """SOL-DIFF-C5, the twins of MFL056 (D.2) on the preset on a global volume: the instance decides it as it decides the
+    presets of today, `experimental` only when listed, `designed` never; the API, the worker and a retry with the same
+    validation. Not twinned: `test_the_options_of_the_gpu_route` and `test_the_product_view_of_the_matrix` read no
+    preset (the syntax of a name, the matrix of the formats); the conversion presets of the instance (`quality-now`,
+    `batch`) name the presets of today until run 5 (H.4), so the twin of `test_the_api_with_the_presets_of_the_instance`
+    sends the options without a preset name."""
+
+    def test_the_instance_decides_the_global_preset(self):
+        cases = [(ENABLED, GLOBAL, "gpu_preset_not_enabled"),                       # experimental, not listed
+                 ({}, GLOBAL, "gpu_preset_not_enabled"),
+                 (dict(LISTED, gpu_cap_usd_runpod="0"), GLOBAL, "server_cap"),
+                 (dict(LISTED, gpu_session_cap_usd="0"), GLOBAL, "server_cap"),
+                 (LISTED, WIDE, "gpu_preset_unverified"),                           # designed, never
+                 (ENABLED, WIDE, "gpu_preset_unverified"),
+                 (LISTED, GLOBAL, None), (LISTED, "runpod-serverless-volume-dc", None)]
+        for values, gpu, code in cases:
+            with self.subTest(values=values, gpu=gpu):
+                settings = self.settings(**values)
+                self.assertEqual(code_of(lambda: services.job_options("pdf", dict(GPU, gpu_preset=gpu), settings)), code)
+                self.assertEqual(services.gpu_availability(gpu, settings), {"available": code is None, "code": code})
+        for listed in (WIDE, GLOBAL + "," + WIDE):
+            with self.subTest(listed=listed):
+                with self.assertRaises(ConfigurationError) as caught:
+                    self.settings(**dict(ENABLED, gpu_presets=listed))
+                self.assertEqual(caught.exception.code, "gpu_preset_unverified")
+
+    def test_the_request_of_the_worker(self):
+        request = engine_request(json.dumps(GLOBAL_GPU), "att", "pdf", settings=self.settings(**LISTED))
+        self.assertEqual(request, {"route": "marker-server", "ocr": "auto", "lang": None, "attempt": "att",
+                                   "server": {"mode": "balanced", "transit_confirmed": True}})
+        self.assertEqual(code_of(lambda: engine_request(json.dumps(GLOBAL_GPU), "att", "pdf",
+                                                        settings=self.settings(**ENABLED))), "gpu_preset_not_enabled")
+        self.assertEqual(code_of(lambda: engine_request(json.dumps(dict(GPU, gpu_preset=WIDE)), "att", "pdf",
+                                                        settings=self.settings(**LISTED))), "gpu_preset_unverified")
+
+    def test_a_job_on_the_global_preset_and_its_retry(self):
+        service = Service(self.settings(**LISTED))
+        self.addCleanup(service.storage.close)
+        job = service.submit(io.BytesIO(PDF), "a.pdf", GLOBAL_GPU)
+        self.assertEqual(json.loads(service.storage.get(job["id"])["options"])["gpu_preset"], GLOBAL)
+        service.cancel(job["id"])
+        with self.assertRaises(Refused) as caught:
+            service.retry(job["id"])
+        self.assertEqual(caught.exception.code, "transit_not_confirmed")
+        again = service.retry(job["id"], {"transit_confirmed": True})
+        self.assertEqual(json.loads(service.storage.get(again["id"])["options"])["gpu_preset"], GLOBAL)
+
+    def test_the_api_with_the_global_preset(self):
+        for values, status, code in ((LISTED, 202, None), (ENABLED, 409, "gpu_preset_not_enabled")):
+            with self.subTest(listed=values is LISTED):
+                settings = self.settings(**values)
+                client = TestClient(create_app(settings), base_url=f"http://127.0.0.1:{settings.port}")
+                csrf = client.get("/api/v1/session").json()["csrf"]
+                headers = {"origin": f"http://127.0.0.1:{settings.port}", "x-mdf-csrf": csrf, "x-filename": "a.pdf"}
+                query = "route=marker-server&server_mode=balanced&gpu_preset=%s" % GLOBAL
+                refused = client.post("/api/v1/runs?" + query, content=PDF, headers=headers)
+                self.assertEqual(refused.status_code, 409)
+                self.assertEqual(refused.json()["code"], "transit_not_confirmed")     # the transit first, as today
+                made = client.post("/api/v1/runs?" + query + "&transit_confirmed=true", content=PDF, headers=headers)
+                self.assertEqual(made.status_code, status, made.text)
+                if code is None:
+                    self.assertEqual(made.json()["options"]["gpu_preset"], GLOBAL)
+                else:
+                    self.assertEqual(made.json()["code"], code)
+                wide = client.post("/api/v1/runs?" + query.replace(GLOBAL, WIDE) + "&transit_confirmed=true",
+                                   content=PDF, headers=headers)
+                self.assertEqual((wide.status_code, wide.json()["code"]), (409, "gpu_preset_unverified"))
+
+    def test_the_readiness_of_the_worker_contacts_no_server(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = Worker(Settings(data_root=tmp + "/data", model_root=tmp + "/models", **LISTED))
+            self.addCleanup(worker.storage.close)
+            CONNECTS.clear()
+            WATCH[0] = True
+            try:
+                state = worker.ready()
+            finally:
+                WATCH[0] = False
+        self.assertNotIn(routes.MARKER_SERVER, state)
+        self.assertEqual([c for c in CONNECTS if "AF_UNIX" not in c[1] and "/run/mdf/launcher/launcher.sock" not in c[1]], [])
 
 
 if __name__ == "__main__":

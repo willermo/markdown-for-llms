@@ -61,7 +61,7 @@ class TestADisarmDuringTheOpening(unittest.TestCase):
     def test_a_disarm_during_the_arm(self):
         inst, w, job, queued, barrier, thread, errors = self.blocked("arm")
         child = int(barrier.read_text())
-        answer = inst.service.gpu_disarm(PRESET)
+        answer = inst.service.gpu_disarm(inst.preset_name)
         wait_for(lambda: not alive(child), within=10, what="the arm child reaped before its barrier lets it go")
         Path(str(barrier) + ".go").write_text("go")
         thread.join(30)
@@ -82,7 +82,7 @@ class TestADisarmDuringTheOpening(unittest.TestCase):
         """Before the durable row: nothing was armed, no row, no window; the job cancelled."""
         inst, w, job, queued, barrier, thread, errors = self.blocked("state")
         child = int(barrier.read_text())
-        answer = inst.service.gpu_disarm(PRESET)
+        answer = inst.service.gpu_disarm(inst.preset_name)
         wait_for(lambda: not alive(child), within=10, what="the child of the reading reaped before its barrier")
         Path(str(barrier) + ".go").write_text("go")
         thread.join(30)
@@ -98,7 +98,7 @@ class TestADisarmDuringTheOpening(unittest.TestCase):
         the disarm of this opening: the session opens; the request is handled as before, by the next `poll`."""
         inst = Instance(self)
         w = inst.worker()
-        inst.service.gpu_disarm(PRESET)
+        inst.service.gpu_disarm(inst.preset_name)
         with inst.service.storage.connect() as conn:
             conn.execute("UPDATE gpu_requests SET created=created-60")
         job = inst.submit()

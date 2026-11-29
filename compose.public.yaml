@@ -47,6 +47,11 @@ services:
       - mdf-data:/data
       - mdf-state:/state
 
+  drivers:
+    volumes:
+      - mdf-data:/data
+      - mdf-state:/state
+
   nginx:
     environment:
       MDF_PUBLIC_NAME: ${MDF_COMPOSE_PUBLIC_NAME:-public.invalid}

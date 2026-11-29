@@ -87,7 +87,17 @@ Errors of a provider (MFL023 B1, SOL2-B2) reach the events, the report and the o
 fields of `providers.closed` (`class`, `op`, `http`, `detail`: the text of this code): the stderr of the CLI of Modal
 stays in the exception in memory, the body of a RunPod answer is never kept.
 
-After `--`, `populate`, `probe-negative`, `probe-valid`, `fault-test` and `concurrency` (MFL033 N5b) run
+`--preset NAME` (MFL056, plan r3.2 App. C.5): a RunPod preset of `gpu/data/presets.json` reaches the provider (its
+volumes and pins, `providers.pin_checks`) and the arm; the wrapped driver gets `--preset NAME --receipts-dir
+<ledger dir>/volumes`; without `--levers` the levers are those of the preset (`levers.compile_cache`), as in the product.
+On a preset on a global volume `--allow-download` needs the lever `compile-cache-populate`, the faults of the boot
+module (`placement-refused-exit`, `placement-refused-stay`, `slow-download`) are admitted, and a command of the engine
+needs a valid verification of the volume (`gpu_volume_unverified` otherwise: `verify-volume` first). Without `--preset`
+everything is as before. `--recovery-form make` prints the commands of the recovery as the targets of `make` run them
+in the containers of the product (`make runpod-session`, `make bench`).
+
+After `--`, `populate`, `probe-negative`, `probe-valid`, `fault-test`, `concurrency` (MFL033 N5b), `verify-volume` and
+`probe-placement` (MFL056) run
 that subcommand of `runpod_endpoint.py` on the endpoint of the session. `--disarmed` arms nothing: the provider must
 be disarmed and idle, and the cap is reserved as an activity; `--cpu-activity` is the same at the
 CPU rate, for the populate of the Modal Volume only (`modal run .../modal_populate.py::populate`) and
@@ -116,15 +126,20 @@ import time
 if __package__:                     # markdown_for_llms.gpu.session: the siblings of the package (MFL023 A2)
     from . import providers as pv
     from . import worker_logs
+    from . import presets as gp
 else:                               # scripts/servers/session.py and its tests: the path of MFL033
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import providers as pv  # noqa: E402
     import worker_logs  # noqa: E402
+    from markdown_for_llms.gpu import presets as gp  # noqa: E402
 
 from markdown_for_llms.bench import secretscan, serverspend, spend  # noqa: E402
 from markdown_for_llms.bench.codes import BenchError  # noqa: E402
 
-DRIVERS = ("populate", "probe-negative", "probe-valid", "fault-test", "concurrency")   # concurrency: MFL033 N5b
+DRIVERS = ("populate", "probe-negative", "probe-valid", "fault-test", "concurrency",   # concurrency: MFL033 N5b
+           "verify-volume", "probe-placement")                                          # MFL056
+FAULTS = ("hang-after-first", "crash-after-first", "wake-fail")
+BOOT_FAULTS = ("placement-refused-exit", "placement-refused-stay", "slow-download")     # MFL056: the boot module
 PR_SET_PDEATHSIG = 1
 STOP_GRACE_S = 20
 CLOCK_MARGIN_S = 60
@@ -143,8 +158,14 @@ class Refusal(Exception):
         self.code, self.detail, self.exit_code = code, detail, exit_code
 
 
-def commands(provider, name, ledger):
+def commands(provider, name, ledger, form=None):
+    """The commands of the recovery: as today (byte for byte) or, with `form` "make" (MFL056, E.2), as the targets of
+    make run them in the containers of the product."""
     runs = str(Path(ledger).parent)
+    if form == "make":
+        return ['make runpod-session ARGS="disarm --name %s"' % name,
+                'make bench BENCH="spend reconcile --runs-dir %s --provider %s --orphan --manual-cents N"'
+                % (runs, provider)]
     return ["python -I -B scripts/servers/session.py disarm --provider %s --name %s --env-file .env --spend-ledger %s"
             % (provider, name, ledger),
             "mdf bench spend reconcile --runs-dir %s --provider %s --orphan --manual-cents N" % (runs, provider)]
@@ -224,18 +245,24 @@ class Session:
     def rate(self):
         return pv.RATES["modal-cpu" if self.a.cpu_activity else self.a.provider]
 
+    def receipts_dir(self):
+        return self.ledger.path.parent / pv.RECEIPTS
+
     def command(self):
         cmd = list(self.a.command)
         if cmd and cmd[0] in DRIVERS:
             if self.a.provider != "runpod":
                 raise Refusal("invalid_setting", "the drivers of runpod_endpoint.py are for RunPod")
+            preset = (["--preset", self.a.preset, "--receipts-dir", str(self.receipts_dir())]
+                      if getattr(self.a, "preset", None) else [])
             cmd = [sys.executable, "-I", "-B", str(pv.HERE / "runpod_endpoint.py"), "--env-file", self.a.env_file,
-                   cmd[0], "--name", self.a.name, "--spend-ledger", str(self.ledger.path)] + cmd[1:]
+                   cmd[0], "--name", self.a.name, "--spend-ledger", str(self.ledger.path)] + preset + cmd[1:]
         if not cmd:
             raise Refusal("invalid_setting", "a command after --")
         return cmd
 
-    MDF_OPTIONS = ("--env-file", "--data-root", "--model-root")   # the options of `mdf` before its subcommand
+    # the options of `mdf` before its subcommand; `--keys-file` since MFL056 (CNB-5: `bin/mdf` passes it)
+    MDF_OPTIONS = ("--env-file", "--keys-file", "--data-root", "--model-root")
     PYTHON = re.compile(r"python(3(\.\d+)?)?")
     PYTHON_FLAGS = ("-I", "-B", "-IB", "-BI")
 
@@ -273,6 +300,9 @@ class Session:
         disarmed = a.disarmed or a.cpu_activity
         self.arming = False
         named = getattr(a, "levers", None)
+        preset = self.preset = getattr(self, "preset", None)
+        if named is None and preset is not None:          # MFL056: the levers of the preset, as in the product
+            named = "" if disarmed else ",".join("compile-cache:" + x for x in preset["levers"]["compile_cache"])
         if named is None:                                 # step 8 of N5b: the levers adopted, on an arm only
             named = "" if disarmed else pv.DEFAULT_LEVERS
         elif named.strip() == pv.NO_LEVERS:
@@ -282,8 +312,9 @@ class Session:
         try:
             self.levers = pv.levers_text(named, a.provider)
         except pv.ProviderError as exc:
-            raise Refusal("invalid_setting", str(exc)) from None
+            raise Refusal("invalid_setting", exc.local) from None            # MFL050 (f): the text of this code
         self.snapshot_rules(disarmed)
+        self.preset_rules(cmd)
         self.experimental = pv.experimental_levers(self.levers)       # MFL045 F5: declared, informative only
         p, s, state = check_start(entries, a.provider, a.name, self.ledger.path, self.prov)
         self.note("start", state=state)
@@ -327,6 +358,7 @@ class Session:
                                       self.rate(), t_arm, fault=a.fault or None, arm_id=arm_id,
                                       extra=dict({"window_s": w, "z_s": z, "tail_s": tail,
                                                   "allow_download": bool(a.allow_download)},
+                                                 **({"preset": a.preset} if getattr(a, "preset", None) else {}),
                                                  **({"levers": self.levers} if self.levers else {}),
                                                  **({"experimental_levers": self.experimental}
                                                     if self.experimental else {})))
@@ -342,6 +374,22 @@ class Session:
                     pass
             os.close(fd)
         return code
+
+    def preset_rules(self, cmd):
+        """MFL056 (module docstring): the rules of `--preset`, before any reading of the provider."""
+        a, preset = self.a, getattr(self, "preset", None)
+        glob = pv.is_global(preset)
+        if a.fault in BOOT_FAULTS and not glob:
+            raise Refusal("invalid_setting", "--fault %s only with a preset on a global volume" % a.fault)
+        if not glob:
+            return
+        if a.allow_download and "compile-cache-populate" not in (self.levers or "").split(","):
+            raise Refusal("invalid_setting", "--allow-download on a global volume only with the lever "
+                          "compile-cache-populate (the populate, which refuses every inference)")
+        if self.engine_command(cmd):
+            why = pv.receipt_refusal(self.receipts_dir(), preset)
+            if why is not None:
+                raise Refusal("gpu_volume_unverified", "%s: run verify-volume first" % why)
 
     SNAP_APP = re.compile(r".+-snap(-fault)?")
 
@@ -380,8 +428,10 @@ class Session:
                 self.arming = True
                 self.alarm(until)
                 try:
+                    preset = getattr(self, "preset", None)
                     info = self.prov.arm(a.fault or "", a.allow_download, deadline=until,
-                                         **({"levers": levers} if levers else {}))
+                                         **({"levers": levers} if levers else {}),
+                                         **({"preset": preset} if preset is not None else {}))
                     self.note("armed", **(info or {}))
                     if a.provider == "modal" and a.url and serverspend_url(self.prov.url) != serverspend_url(a.url):
                         raise pv.ProviderError("modal: the URL after the deploy differs from --url")
@@ -695,7 +745,7 @@ class Session:
         try:
             timeout = pv.modal_populate_timeout()
         except pv.ProviderError as exc:
-            raise Refusal("invalid_setting", str(exc)) from None
+            raise Refusal("invalid_setting", exc.local) from None            # MFL050 (f): the text of this code
         need = (Decimal(timeout) * self.rate() * 100).quantize(Decimal("0.01"), ROUND_CEILING)
         if a_cents < need:
             raise Refusal("server_cap", "the reserve of %s cents is under the limit of the populate: %d s at the CPU "
@@ -746,7 +796,8 @@ def status(a, prov, out=None):
     open_ = [w for w in s["windows"] if w["status"] == "open"]
     orphan = [w for w in s["windows"] if w["status"] == "orphan" and not w["reconciled"]]
     report = {"provider": a.provider, "name": a.name, "state": state, "total_cents": s["total_cents"],
-              "open": open_, "orphan": orphan, "commands": commands(a.provider, a.name, a.spend_ledger)}
+              "open": open_, "orphan": orphan,
+              "commands": commands(a.provider, a.name, a.spend_ledger, getattr(a, "recovery_form", None))}
     if a.provider == "runpod":
         report["balance_usd"] = prov.balance()
     pv.emit(report, out)
@@ -790,7 +841,7 @@ def disarm(a, prov, clock=time.time, sleep=time.sleep, out=None):
             serverspend.disarm(locked, a.provider, arm_id, round(zero, 3), False, orphan=True, extra=extra)
             closed.append(arm_id)
     report = {"disarm": a.name, "zero": True, "zero_latency_s": round(zero - t_disarm, 3), "orphan_closed": closed,
-              "commands": commands(a.provider, a.name, a.spend_ledger)[1:]}
+              "commands": commands(a.provider, a.name, a.spend_ledger, getattr(a, "recovery_form", None))[1:]}
     if restored is not None:
         report["flashboot_restored"] = restored
         if restored is False:
@@ -810,10 +861,12 @@ def parser():
         q.add_argument("--name", required=True)
         q.add_argument("--spend-ledger", required=True)
         q.add_argument("--env-file", required=True)
+        q.add_argument("--preset")                                 # MFL056: a RunPod preset of gpu/data/presets.json
+        q.add_argument("--recovery-form", choices=("make",))       # MFL056: the commands as the targets of make
         if name == "run":
             q.add_argument("--cap-usd", required=True)
             q.add_argument("--spend-cap-usd", required=True)
-            q.add_argument("--fault", choices=("hang-after-first", "crash-after-first", "wake-fail"))
+            q.add_argument("--fault", choices=FAULTS + BOOT_FAULTS)
             q.add_argument("--allow-download", action="store_true")
             mode = q.add_mutually_exclusive_group()
             mode.add_argument("--disarmed", action="store_true")
@@ -835,16 +888,20 @@ def main(argv=None, factory=None, out=None):
             if not _usd(value):
                 pv.emit({"code": "invalid_setting", "detail": "an amount in USD"}, out)
                 return 2
-    factory = factory or (lambda: pv.make(a.provider, a.name, a.env_file))
     try:
+        preset = preset_of(a)
+        factory = factory or (lambda: pv.make(a.provider, a.name, a.env_file, preset=preset))
         prov = factory()
         if a.cmd == "status":
             return status(a, prov, out)
         if a.cmd == "disarm":
             return disarm(a, prov, out=out)
-        return Session(a, prov, out=out).run()
+        ses = Session(a, prov, out=out)
+        ses.preset = preset
+        return ses.run()
     except Refusal as exc:
-        pv.emit({"code": exc.code, "detail": exc.detail, "commands": commands(a.provider, a.name, a.spend_ledger)}, out)
+        pv.emit({"code": exc.code, "detail": exc.detail,
+                 "commands": commands(a.provider, a.name, a.spend_ledger, getattr(a, "recovery_form", None))}, out)
         return exc.exit_code
     except pv.ProviderError as exc:
         pv.emit(dict({"code": "provider_error"}, **pv.closed(exc)), out)     # MFL023 B1: never str() of the error
@@ -852,6 +909,18 @@ def main(argv=None, factory=None, out=None):
     except BenchError as exc:
         pv.emit({"code": exc.code.value, "detail": exc.detail}, out)
         return 3
+
+
+def preset_of(a):
+    """MFL056: the RunPod preset of `--preset`, or None; a refusal for an unknown one or one of another provider."""
+    name = getattr(a, "preset", None)
+    if not name:
+        return None
+    table = gp.load()
+    if a.provider != "runpod" or name not in table or table[name]["provider"] != "runpod":
+        raise Refusal("invalid_setting", "--preset names a RunPod preset of gpu/data/presets.json, with --provider runpod",
+                      exit_code=2)
+    return table[name]
 
 
 def _usd(value):

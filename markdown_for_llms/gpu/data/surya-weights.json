@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "model": "datalab-to/surya-ocr-2.5",
+  "revision": "00c843e9cae45611dca0a6dc2c9bbbf2dadaaed3",
+  "source": "https://huggingface.co/datalab-to/surya-ocr-2.5 at the revision; read on 2026-11-28 (MFL056)",
+  "files": [
+    {"name": "config.json", "bytes": 2695, "sha256": "37b7e37ff4ca2e6ec7c67e2808b61274c0d08aeef80bb03349637743ae7db2ec"},
+    {"name": "generation_config.json", "bytes": 132, "sha256": "b3bb9900f84f37fe8686fdb70f3a435d30ea89076810b5332b70fd21edde81e4"},
+    {"name": "preprocessor_config.json", "bytes": 390, "sha256": "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516"},
+    {"name": "processor_config.json", "bytes": 1191, "sha256": "d89ef49ce9cd37fbf510158e13c1ef063d9286411c1ec9049932dbe0487143b1"},
+    {"name": "tokenizer.json", "bytes": 4228747, "sha256": "49753fd82a5800f975d18d301203450d42f1a46c2b0247343c93239f122684c1"},
+    {"name": "tokenizer_config.json", "bytes": 775, "sha256": "273af4267d997926aea04103971a6f317c16c503f2ef924150f83ed0eb3bdcfd"},
+    {"name": "chat_template.jinja", "bytes": 2872, "sha256": "86f17a85672e7f367b5e6c6de6f67f53ede0fba4abb3d67c583a6ef647c1aa85"},
+    {"name": "video_preprocessor_config.json", "bytes": 385, "sha256": "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13"},
+    {"name": "model.safetensors", "bytes": 1378772208, "sha256": "6940baca2d16a20b15b7302cac7253246c78c95469920fcdb064963f48b5cb17"}
+  ]
+}

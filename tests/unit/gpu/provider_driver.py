@@ -16,6 +16,8 @@ The checkout comes first on sys.path, as in `opchild_driver.py`. STATE.json (eve
     endpoint      fields that replace those of the RunPod endpoint at rest; volume: those of its volume
     system        the system lines of the Modal app; containers: its containers
     leak          a text the provider repeats in its errors (a synthetic key)
+    profile       "global" (MFL056): the endpoint, the facts and the arm of the RunPod preset on a global volume
+    workers       the workers a reading lists ([{id, status, data_center}]; MFL056, the data centers of the clock)
 
 The driver appends each call to `calls` ([op, pid]) under a lock, so that the children of two threads never lose one.
 """
@@ -61,6 +63,30 @@ def endpoint(over=None):
     return ep
 
 
+def global_preset():
+    from markdown_for_llms.gpu import presets
+    return presets.load()["runpod-serverless-global"]
+
+
+def global_endpoint(over=None):
+    """MFL056: the endpoint of the RunPod preset on a global volume at rest, born from `create_body`."""
+    body = providers.create_body("mdf-surya", "gv1", None, preset=global_preset())
+    ep = dict(body, id="ep1", networkVolumes=[], mounts=dict(body["mounts"], network=[]),
+              gpu=dict(body["gpu"], count=1))
+    ep.update(over or {})
+    return ep
+
+
+def global_facts(preset):
+    dcs = [{"id": d, "name": d, "availability": "LOW"} for d in preset["data_centers"]]
+    secure = [{"id": "NVIDIA RTX A5000", "pool": providers.POOL, "secure": True, "price": {"serverless": 0.75},
+               "dataCenters": dcs}]
+    community = [{"id": "NVIDIA RTX A5000", "pool": providers.POOL, "secure": True, "price": {"serverless": 0.75},
+                  "dataCenters": [{"id": "EU-RO-1", "name": "EU-RO-1"}]}]
+    volumes = [{"id": "gv1", "name": preset["volume"]["name"], "createdAt": "2026-11-28T10:00:00Z"}]
+    return volumes, secure, [{"id": d["id"], "networkVolumeTypes": []} for d in dcs], community
+
+
 class Fake:
     def __init__(self, path):
         self.path = path
@@ -93,7 +119,7 @@ class Fake:
     def state(self):
         self.act("state")
         with Locked(self.path) as s:
-            return {"armed": bool(s.get("armed")), "busy": bool(s.get("busy")), "workers": [],
+            return {"armed": bool(s.get("armed")), "busy": bool(s.get("busy")), "workers": list(s.get("workers") or []),
                     "flashboot": (s.get("endpoint") or {}).get("flashboot", "OFF") if self.provider == "runpod" else None}
 
     @property
@@ -103,9 +129,13 @@ class Fake:
 
     def endpoint(self, name=None, refresh=False):
         with Locked(self.path) as s:
+            if s.get("profile") == "global":
+                return global_endpoint(s.get("endpoint"))
             return endpoint(s.get("endpoint"))
 
-    def pin_facts(self):
+    def pin_facts(self, preset=None):
+        if providers.is_global(preset):                  # MFL056: the facts of the profile of a global volume
+            return global_facts(preset)
         with Locked(self.path) as s:
             volume = dict({"id": "vol1", "name": providers.VOLUME, "dataCenter": "CA-MTL-1", "type": "HIGH_PERFORMANCE",
                            "size": 10}, **(s.get("volume") or {}))
@@ -120,7 +150,10 @@ class Fake:
         if self.provider == "modal":
             return {"url": url or MODAL_URL, "volume": providers.VOLUME,
                     "proxy_token": {"proxy_tokens": 1, "in_workspace": True, "scoped": False}}
-        return {"env_changed": True, "gpu_changed": False, "flashboot": "OFF", "flashboot_changed": False}
+        info = {"env_changed": True, "gpu_changed": False, "flashboot": "OFF", "flashboot_changed": False}
+        if providers.is_global(preset):
+            info["data_centers"] = {"admitted": list(preset["data_centers"]), "community": [], "unknown": []}
+        return info
 
     def disarm(self):
         self.act("disarm")

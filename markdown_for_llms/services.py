@@ -55,7 +55,13 @@ REFUSALS = {
                              "ledger and its caps are: mdf submit --preset NAME --wait FILE"),
     "gpu_preset_unknown": "No GPU preset of that name",
     "gpu_preset_superseded": "The GPU preset is superseded: it is listed for its measures and never used",
-    "gpu_volume_unsupported": "The GPU preset has a global volume, which arrives with a later version",
+    "gpu_volume_unsupported": "The GPU preset has a global volume, which its provider does not have",
+    "gpu_preset_unverified": ("The GPU preset was never run live: it is listed and cannot be enabled until a run "
+                              "verifies it"),
+    "gpu_volume_unverified": ("The global volume of the GPU preset has no valid verification: run verify-volume "
+                              "(docs/how-to/run-in-containers.md), then retry"),
+    "worker_outside_data_centers": ("A worker of the GPU preset was placed outside the data centers admitted: the "
+                                    "session was closed; retry later"),
     "gpu_preset_not_enabled": "The GPU preset is not enabled on this instance",
     "session_orphaned": ("A GPU window of this provider is orphan or not certified: the ledger counts the provider at its "
                          "cap until the window is reconciled with the invoice"),
@@ -243,6 +249,9 @@ def gpu_notice(name, preset):
                 "Nothing is rented and nothing is charged. Send only documents you may send to that machine.")
     group = preset["gpu"]["group"]
     where = preset["data_center"] or "a region chosen by Modal"
+    if preset.get("data_centers"):                       # MFL056: a RunPod preset on a global volume, experimental
+        where = ("one of the data centers %s, Secure Cloud by the catalogue of RunPod, read at every arm; an %s preset, "
+                 "not measured yet" % (", ".join(preset["data_centers"]), preset["status"]))
     return ("With this preset the page images leave this computer: they are sent to a GPU rented by the second on %s "
             "(%s, %s) through the relay of the worker, which keeps the key; nothing is stored there after the session. "
             "Send only documents you may share with %s." % (PROVIDER_NAMES[preset["provider"]], where,
@@ -692,9 +701,9 @@ class Service:
         worker = ((self.worker_gpu() or {}).get("presets") or {}).get(preset) or {}
         state = with_worker(gpu_availability(preset, self.settings), worker)
         group = p["gpu"]["group"]
-        region = (p["data_center"] or "chosen by Modal") if rented else \
+        region = (p.get("data_centers") or p["data_center"] or "chosen by Modal") if rented else \
             ("this computer" if p["provider"] == "local" else "your GPU server")
-        return {"gpu_preset": preset, "provider": p["provider"], **state, **gpu_presets.traits(p),
+        return {"gpu_preset": preset, "provider": p["provider"], "status": p["status"], **state, **gpu_presets.traits(p),
                 "region": region, "gpu": group if isinstance(group, list) else [group],
                 "a_cents": worker.get("a_cents"), "w_s": worker.get("w_s"),
                 "minimum_reserve_cents": worker.get("minimum_reserve_cents"),

@@ -8,6 +8,13 @@
       "url": "https://YOUR_ENDPOINT_ID.api.runpod.ai",
       "key_env": ["RUNPOD_API_KEY"]
     },
+    "runpod-global": {
+      "kind": "runpod",
+      "preset": "runpod-serverless-global",
+      "resource": "mdf-surya-global-0a1b2c",
+      "url": "https://YOUR_ENDPOINT_ID.api.runpod.ai",
+      "key_env": ["RUNPOD_API_KEY"]
+    },
     "modal": {
       "kind": "modal",
       "preset": "modal-base",

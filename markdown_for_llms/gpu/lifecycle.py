@@ -40,6 +40,15 @@ that are not `closed` are closed from their own references (ledger, provider, re
 settings of today; a ledger recorded but missing, a key missing, or no zero is `gpu_unrecoverable`: the worker stops
 before any claim, with the commands that close the window by hand.
 
+A RunPod preset on a global volume (MFL056, plan r3.2 §4-§5, App. C.5, H.6): at step 1, before any call, the receipt of
+its volume (`providers.receipt_refusal`, written by `runpod_endpoint.py verify-volume` in `<ledger dir>/volumes`), else
+`gpu_volume_unverified`; at step 5 the global volume the endpoint mounts must be that of the receipt. Once armed, the
+clock thread reads the workers every PLACEMENT_EVERY_S in a child: a worker in a data center outside those the arm
+admitted, or a worker RUNNING without a data center in two readings in a row, closes the session
+(`worker_outside_data_centers`; the window is not clean); a failed reading is noted and closes nothing: it detects,
+it does not certify where each request goes (the gate of the boot module does). A saved worker log that holds
+`mdf_volume_unverified`, `mdf_volume_corrupt` or `mdf_volume_missing` removes the receipt.
+
 A preset that costs nothing (MFL051 B: the local GPU and the remote server of the user, `presets.TRAITS`) has no
 session: `open` refuses it, the readiness reports it without a ledger, a reserve or a window, and its jobs are local
 jobs for a session that lingers; the worker converts them with `adapters.direct`. The readings of the panels (the
@@ -83,7 +92,10 @@ NO_CAPACITY_S = 300                 # Modal: waiting to be scheduled this long w
 ORDINARY = frozenset({"idle", "arm_ahead_expired", "local_job", "another_preset", "user_disarm", "term", "stop"})
 # The closed code a job gets when the session it ran on closed under it.
 JOB_CODES = {"term": Code.SERVER_DEADLINE.value, "unobserved_interval": Code.SERVER_DEADLINE.value,
-             "modal_no_capacity": codes.MODAL_NO_CAPACITY, "user_disarm": "cancelled", "stop": "interrupted"}
+             "modal_no_capacity": codes.MODAL_NO_CAPACITY, "user_disarm": "cancelled", "stop": "interrupted",
+             "worker_outside_data_centers": codes.WORKER_OUTSIDE_DATA_CENTERS}
+PLACEMENT_EVERY_S = 30              # MFL056: the data centers of the workers of a global volume read so often
+INVALIDATING = ("mdf_volume_unverified", "mdf_volume_corrupt", "mdf_volume_missing")
 NO_CAPACITY_TEXT = "Modal had no GPU: retry later or choose the preset Batch (RunPod)"
 DISARM_READ_S = 1.0                 # OPENING: the requests to disarm read at most this often by the stop of its children
 DISARM_READ_TIMEOUT_S = 0.5         # ... on a connection that waits at most this long for a lock (MFL023 B10)
@@ -302,6 +314,8 @@ class Session:
         self.a_cents = None
         self.w = None
         self.t_zero = None
+        self.admitted = None                              # MFL056: the data centers the arm admitted (global volume)
+        self.placement = {"last": None, "unplaced": {}}
 
     # --- the diary -------------------------------------------------------------------------------------
 
@@ -364,6 +378,7 @@ class Session:
             while not self.state.closing.is_set():
                 self.sample()
                 self.watch_capacity()
+                self.watch_placement()
                 if self.state.closing.is_set():
                     break
                 self.m.clocks.idle(STEP_S)
@@ -395,6 +410,36 @@ class Session:
         if self.waiting["at"] is not None and now >= min(self.waiting["at"], self.waiting["first_seen"]) + NO_CAPACITY_S:
             self.note("modal-no-capacity", seconds=NO_CAPACITY_S)
             self.state.request_close("modal_no_capacity")
+
+    def watch_placement(self):
+        """MFL056 (module docstring, H.6): the data centers of the workers of a preset on a global volume, every
+        PLACEMENT_EVERY_S once armed; it detects and closes, it never certifies the destination of a request."""
+        if self.admitted is None or not self.armed_ok:
+            return
+        now = self.m.clocks.wall()
+        if self.placement["last"] is not None and now - self.placement["last"] < PLACEMENT_EVERY_S:
+            return
+        self.placement["last"] = now
+        r = self.child("state", {"preset": self.preset}, budget_s=60,
+                       stop=lambda: self.sample() or self.state.closing.is_set())
+        if not r["ok"]:
+            self.note("placement-read-failed", **(r["error"] or {}))
+            return
+        unplaced = self.placement["unplaced"]
+        for w in (r["result"].get("state") or {}).get("workers") or []:
+            wid, dc = w.get("id"), w.get("data_center")
+            if dc is not None and dc not in self.admitted:
+                self.note("worker-outside-data-centers", worker=wid, data_center=dc, admitted=list(self.admitted))
+                self.state.request_close("worker_outside_data_centers")
+                return
+            if dc is None and str(w.get("status") or "").upper() == "RUNNING":
+                unplaced[wid] = unplaced.get(wid, 0) + 1
+                if unplaced[wid] >= 2:
+                    self.note("worker-without-data-center", worker=wid)
+                    self.state.request_close("worker_outside_data_centers")
+                    return
+            else:
+                unplaced.pop(wid, None)
 
     def close(self):
         """CLOSING (module docstring), in the clock thread only."""
@@ -536,12 +581,31 @@ class Session:
             import hashlib
             info.update(saved=str(dest), sha256=hashlib.sha256(dest.read_bytes()).hexdigest(), gpus=worker_logs.gpus(dest))
             self.note("worker-log-saved", lines=info.get("lines"))
+            if providers.is_global(self.preset) and invalidates(dest):
+                removed = providers.remove_receipt(Path(self.m.ledger_dir) / providers.RECEIPTS, self.preset)
+                self.note("volume-receipt-removed", removed=removed)
             return info
         except Exception as exc:
             self.note("worker-log-error", **providers.closed(exc))
             return {"saved": None, "error": type(exc).__name__}
         finally:
             shutil.rmtree(src.parent, ignore_errors=True)
+
+
+def invalidates(path):
+    """MFL056: whether a saved worker log holds an inert mode of the volume that voids its receipt (INVALIDATING)."""
+    from . import worker_logs
+    try:
+        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return True                                      # a log that cannot be read proves nothing: no receipt
+    for text in lines:
+        e = worker_logs.parse(text)
+        ev = (e or {}).get("event") or {}
+        if e is not None and e["source"] != "session" and ev.get("event") == "mdf_inert" and \
+                ev.get("code") in INVALIDATING:
+            return True
+    return False
 
 
 def real_follower(session, path):
@@ -606,6 +670,11 @@ class Manager:
             keys = servers.read_keys(ep, self.env_file)
         except EngineError as exc:
             raise Refusal(exc.code.value, "the keys of the GPU preset in the env file of the worker") from None
+        receipts = Path(self.ledger_dir) / providers.RECEIPTS
+        if providers.is_global(preset):                   # MFL056: the verification of the volume, before any call
+            why = providers.receipt_refusal(receipts, preset)
+            if why is not None:
+                raise Refusal(codes.GPU_VOLUME_UNVERIFIED, why)
         s = Session(self, name, preset, ep, keys, origin)
         # step 2: the ledger, read only
         Path(self.ledger_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -654,6 +723,10 @@ class Manager:
             if r["result"].get("url") != s.url:
                 raise Refusal(Code.SERVER_NOT_CONFIGURED.value, "the URL of the endpoint is not the URL of servers.json")
             s.endpoint_id = r["result"].get("endpoint_id")
+            if providers.is_global(preset):               # MFL056: the volume mounted is that of the receipt
+                why = providers.receipt_refusal(receipts, preset, r["result"].get("global_volume"))
+                if why is not None:
+                    raise Refusal(codes.GPU_VOLUME_UNVERIFIED, why)
         if asked(force=True):                             # disarmed before any row: nothing to close
             raise Refusal(JOB_CODES["user_disarm"], "disarmed by the user while the session opened")
         # step 6: the durable row, the lock, the arm row, the clock thread
@@ -726,7 +799,11 @@ class Manager:
             s.state.request_close("server_not_configured")
             raise Refusal(Code.SERVER_NOT_CONFIGURED.value, "the URL after the arm differs from servers.json")
         s.armed_ok = True
-        s.note("armed", **{k: v for k, v in (r["result"].get("info") or {}).items() if not isinstance(v, dict)})
+        info = r["result"].get("info") or {}
+        s.note("armed", **{k: v for k, v in info.items() if not isinstance(v, dict)})
+        if providers.is_global(preset):                   # MFL056: the data centers of this arm, for the clock thread
+            s.admitted = list((info.get("data_centers") or {}).get("admitted") or [])
+            s.note("admitted", data_centers=info.get("data_centers"))
         s.start_follower()
         if not (s.state.move("open", {"opening"}) and transition(self.storage, s.arm_id, "open", ("opening",))):
             raise Refusal(self.job_code(s), "the session closed while it opened")
@@ -979,6 +1056,8 @@ class Manager:
                 continue
             item = dict(gpu_availability(name, self.settings), minimum_reserve_cents=None, a_cents=None, w_s=None,
                         open_session=self.serves(name))
+            if name in table:
+                item["preset_status"] = table[name]["status"]  # MFL056 (D5): shown, never a refusal by itself
             ep = None
             try:
                 ep = endpoint_of(self.settings.servers, name, endpoints)
@@ -994,6 +1073,9 @@ class Manager:
                             and not item["open_session"]):
                         item.update(available=False, code=Code.SERVER_CAP.value)
                 servers.read_keys(ep, self.env_file)
+                if (item["available"] and providers.is_global(table[name]) and providers.receipt_refusal(
+                        Path(self.ledger_dir) / providers.RECEIPTS, table[name]) is not None):
+                    item.update(available=False, code=codes.GPU_VOLUME_UNVERIFIED)   # MFL056: verify-volume first
             except Refusal as exc:
                 item.update(available=False, code=exc.code)
             except EngineError as exc:

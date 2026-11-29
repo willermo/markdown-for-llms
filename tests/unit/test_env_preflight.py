@@ -296,6 +296,329 @@ class GpuOfTheUserTests(PreflightTests):
                 self.assertEqual(out.split(" ")[0], address)
 
 
+DRIVERS_DOCKER = r'''#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_LOG"
+case "$*" in
+  "context inspect"*) echo "${FAKE_ENDPOINT:-unix://$FAKE_SOCKET}" ;;
+  "compose --env-file /dev/null --profile tools ps --status running -q launcher") [ -n "${FAKE_DOWN:-}" ] || echo c1 ;;
+  "compose --env-file /dev/null --profile tools run "*) exit 0 ;;
+  "image inspect "*) [ -z "${FAKE_NO_IMAGE:-}" ] ;;
+  "inspect --format {{.State.Running}} "*) [ -z "${FAKE_RUNNING:-}" ] && echo false || echo true ;;
+  "inspect --format {{.State.Status}} "*)
+    for last; do :; done
+    [ -n "${FAKE_RUNNING:-}" ] || { echo "error: no such object: $last" >&2; exit 1; }
+    echo running ;;
+  "kill --signal "*|"logs -f "*|"ps -a -q --filter name="*|"rm -f "*) exit 0 ;;
+  "run "*) exit 0 ;;
+  *) exec "$(dirname "$0")/docker-base" "$@" ;;
+esac
+'''
+FAKE_GIT = '#!/bin/sh\nprintf "%040d\\n" 7\n'
+
+# CARBON CNB-1: a Docker with the state of one container (FAKE_STATE/status) and a client `compose run` that the signal
+# finds at one point of its start (FAKE_MODE). The client of a background list in `sh` has SIGINT ignored (POSIX), so it
+# leaves only at the SIGTERM of `drivers_run`, as a client still busy with its API calls; what the daemon has done by
+# then is the mode: `created` (created, never started), `race` (it starts the container while it closes), `exited`
+# (the container ended, not removed yet), `none` (nothing created), `running` (the client leaves, the container goes on).
+# An absent container is answered as Docker 29.10 does (checks/inspect-absent-host.txt of MFL056); FAKE_INSPECT_FAILS
+# (a number, or `always`) makes the first readings of the state fail as with a daemon out of reach (DELTA-N2).
+SIGNAL_DOCKER = r'''#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_LOG"
+st="$FAKE_STATE/status"
+case "$*" in
+  "compose --env-file /dev/null --profile tools run "*)
+    case "$FAKE_MODE" in
+      created|race) echo created > "$st" ;;
+      running|exited) echo running > "$st" ;;
+    esac
+    case "$FAKE_MODE" in
+      race) trap 'echo running > "$st"; echo client-ended >> "$FAKE_LOG"; exit 143' TERM ;;
+      exited) trap 'echo exited > "$st"; echo client-ended >> "$FAKE_LOG"; exit 143' TERM ;;
+      *) trap 'echo client-ended >> "$FAKE_LOG"; exit 143' TERM ;;
+    esac
+    : > "$FAKE_STATE/ready"
+    while :; do sleep 0.05; done ;;
+  "inspect --format {{.State.Running}} "*) [ "$(cat "$st" 2> /dev/null)" = running ] && echo true || echo false ;;
+  "inspect --format {{.State.Status}} "*)
+    for last; do :; done
+    n=$(cat "$FAKE_STATE/failed" 2> /dev/null || echo 0)
+    if [ "${FAKE_INSPECT_FAILS:-0}" = always ] || [ "$n" -lt "${FAKE_INSPECT_FAILS:-0}" ]; then
+      echo $((n + 1)) > "$FAKE_STATE/failed"; echo inspect-failed >> "$FAKE_LOG"
+      echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2
+      exit 1
+    fi
+    [ -f "$st" ] || { echo "error: no such object: $last" >&2; exit 1; }
+    cat "$st" ;;
+  "kill --signal "*)
+    [ "$(cat "$st" 2> /dev/null)" = running ] || { echo kill-missed >> "$FAKE_LOG"; exit 1; }
+    rm -f "$st"; echo kill-delivered >> "$FAKE_LOG" ;;                    # it ends, the daemon removes it (--rm)
+  "logs -f "*) exit 0 ;;
+  "ps -a -q --filter name="*) [ ! -f "$st" ] || echo c9 ;;
+  "rm -f "*) rm -f "$st" ;;
+  *) echo "unexpected: $*" >&2; exit 9 ;;
+esac
+'''
+
+
+def expand(target, values):
+    """The recipe of `target` of the Makefile as `make -n` gives it: the variables of the Makefile and of the call
+    replaced, `$$` as `$`, the lines joined (the container of the suite may have no `make`)."""
+    import re
+    text = (ROOT / "Makefile").read_text()
+    body = re.search(r"^%s:[^\n]*\n((?:\t[^\n]*\n)+)" % re.escape(target), text, re.M).group(1)
+    body = body.replace("\\\n", " ").replace("\t", "").strip().lstrip("@")
+    names = dict(values)
+    names.setdefault("DRIVERS_READY", re.search(r"^DRIVERS_READY = (.*)$", text, re.M).group(1))
+    names.setdefault("TOOLS", "docker compose --env-file /dev/null --profile tools")
+    names.setdefault("IMAGE", "mdf-app")
+    for _ in range(3):
+        for name, value in names.items():
+            body = body.replace("$(%s)" % name, value)
+    return body.replace("$$", "$")
+
+
+class DriversTargetsTests(PreflightTests):
+    """MFL056 (D.1, row «Ricette dei bersagli»; SOL-R2-C1, CARBON-R3-C3): the targets of the drivers check the env file
+    on its current path before compose_environment reads it and before every `compose run` mounts it; no chmod; the
+    launcher of the product must run; `run-tool-tests` reads no env file and calls no compose."""
+
+    def setUp(self):
+        super().setUp()
+        bin_dir = self.base / "bin"
+        (bin_dir / "docker").rename(bin_dir / "docker-base")              # the other commands: the fake of the class
+        (bin_dir / "docker").write_text(DRIVERS_DOCKER)
+        (bin_dir / "docker").chmod(0o755)
+        (bin_dir / "git").write_text(FAKE_GIT)
+        (bin_dir / "git").chmod(0o755)
+        self.log = self.base / "docker.log"
+        self.log.write_text("")
+        self.env.update(FAKE_LOG=str(self.log))
+        (self.checkout / "scripts").mkdir()
+        (self.checkout / "scripts" / "env-preflight.sh").write_text(SCRIPT.read_text())
+
+    def target(self, target, env_file, args="catalog", extra=None):
+        code = expand(target, {"ENV": str(env_file), "ARGS": args, "DIR": "temp/run1", "TOOL": "p0_read.py"})
+        proc = subprocess.run(["sh", "-c", code], capture_output=True, text=True, cwd=self.checkout,
+                              env={**self.env, **(extra or {})}, timeout=60)
+        return proc.returncode, proc.stderr, [x for x in self.log.read_text().splitlines()]
+
+    def runs(self, lines):
+        return [x for x in lines if " run " in " " + x + " " and x.startswith("compose")]
+
+    def test_the_file_on_its_current_path_before_every_run(self):
+        env = self.env_file("MDF_GPU_CAP_USD_RUNPOD=2.00\n")
+        code, err, lines = self.target("runpod-session", env, "status --name N")
+        self.assertEqual(code, 0, err)
+        run, = self.runs(lines)
+        self.assertIn("driver_entry session", run)
+        self.assertIn("--spend-cap-usd 2.00", run)
+        self.assertIn("--expect-data %s,%s" % ("0" * 39 + "7", "0" * 39 + "7"), run)
+        # the same file replaced by a link: refused before compose_environment, no run more
+        target = self.env_file("MDF_GPU_CAP_USD_RUNPOD=9\n", name="elsewhere")
+        env.unlink()
+        env.symlink_to(target)
+        code, err, lines = self.target("runpod-session", env, "status --name N")
+        self.assertNotEqual(code, 0)
+        self.assertIn("is a link", err)
+        self.assertEqual(len(self.runs(lines)), 1)
+        self.assertEqual(len([x for x in lines if x.startswith("context inspect")]), 1)   # compose_environment not run
+        # a file 0644: the run, and its mode unchanged (no chmod)
+        env.unlink()
+        env = self.env_file("MDF_GPU_CAP_USD_RUNPOD=2.00\n", mode=0o644)
+        code, err, lines = self.target("runpod", env, "catalog --clouds")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.runs(lines)), 2)
+        self.assertEqual(oct(env.stat().st_mode & 0o777), "0o644")
+        env.unlink()
+        code, err, lines = self.target("runpod", env)
+        self.assertNotEqual(code, 0)
+        self.assertIn("cp .env.example .env, then make up", err)
+        self.assertEqual(len(self.runs(lines)), 2)
+
+    def test_the_product_must_run(self):
+        env = self.env_file("")
+        code, err, lines = self.target("runpod", env, extra={"FAKE_DOWN": "1"})
+        self.assertNotEqual(code, 0)
+        self.assertIn("run make up", err)
+        self.assertEqual(self.runs(lines), [])
+
+    def test_run_tool_dirs_and_run_tool_tests_without_the_env_file(self):
+        run = self.checkout / "temp" / "run1"
+        (run / "tools" / "tests").mkdir(parents=True)
+        (run / "tools" / "p0_read.py").write_text("")
+        code, out, err = self.sh('run_tool_dirs temp/run1 p0_read.py; echo "$mdf_tool_dir $mdf_tool_out"')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "%s %s" % (run.resolve() / "tools", run.resolve() / "live"))
+        self.assertEqual(oct((run / "live").stat().st_mode & 0o777), "0o700")
+        for d, t, reason in (("other/run1", "p0_read.py", "under temp/"), ("temp/run1", "../x", "the name of a file"),
+                             ("temp/../run1", "p0_read.py", "no .."), ("temp/run1", "absent.py", "is not a file"),
+                             ("temp/none", "p0_read.py", "not a directory")):
+            with self.subTest(d=d, t=t):
+                code, _, err = self.sh('run_tool_dirs "%s" "%s"' % (d, t))
+                self.assertNotEqual(code, 0)
+                self.assertIn(reason, err)
+        code, err, lines = self.target("run-tool-tests", self.base / "absent.env")
+        self.assertEqual(code, 0, err)
+        self.assertFalse([x for x in lines if x.startswith("compose") or x.startswith("context")])
+        docker_run, = [x for x in lines if x.startswith("run ")]
+        self.assertIn("--network none", docker_run)
+        self.assertNotIn("/run/mdf/env", docker_run)
+        code, err, lines = self.target("run-tool-tests", self.base / "absent.env", extra={"FAKE_NO_IMAGE": "1"})
+        self.assertNotEqual(code, 0)
+        self.assertIn("run make up", err)
+
+    def test_drivers_run_sends_the_signal_to_the_container(self):
+        """H.8 (j) found false on 28/11: `docker compose run -T` forwards no signal; `drivers_run` names the container,
+        sends it the signal the shell got (or SIGTERM when the client ended with the container still running) and
+        follows it to its end. The run itself is proven on the host (checks/signals-host.txt of the run)."""
+        code, out, err = self.sh("COMPOSE_PROJECT_NAME=synthetic; drivers_run drivers true; echo ok")
+        self.assertEqual((code, out), (0, "ok"), err)
+        run, = [x for x in self.log.read_text().splitlines() if x.startswith("compose")]
+        self.assertRegex(run, r"run --rm -T --no-deps --name synthetic-drivers-[0-9a-f]{12} drivers true$")
+        self.assertFalse([x for x in self.log.read_text().splitlines() if x.startswith("kill")])
+        self.log.write_text("")
+        # the client ended while the container still runs (a Ctrl+C reached the client): SIGTERM to the container
+        code, out, err = self.sh("COMPOSE_PROJECT_NAME=synthetic; drivers_run drivers true || echo exit $?",
+                                 {"FAKE_RUNNING": "1"})
+        lines = self.log.read_text().splitlines()
+        self.assertEqual(out, "exit 130")
+        self.assertTrue([x for x in lines if x.startswith("kill --signal TERM synthetic-drivers-")], lines)
+        self.assertTrue([x for x in lines if x.startswith("logs -f --since ")], lines)
+
+    def test_drivers_run_reads_the_state_after_the_client(self):
+        """CARBON CNB-1: the client is closed before the state of the container is read; `running` gets the signal."""
+        code, out, err = self.sh("COMPOSE_PROJECT_NAME=synthetic; drivers_run drivers true || echo exit $?",
+                                 {"FAKE_RUNNING": "1"})
+        lines = self.log.read_text().splitlines()
+        status = [i for i, x in enumerate(lines) if x.startswith("inspect --format {{.State.Status}} synthetic-")]
+        kills = [i for i, x in enumerate(lines) if x.startswith("kill --signal TERM synthetic-drivers-")]
+        self.assertEqual(out, "exit 130")
+        self.assertTrue(status and kills and status[0] < kills[0], lines)
+        self.assertFalse([x for x in lines if x.startswith("rm ")], lines)
+
+    def test_the_data_of_the_checkout(self):
+        code, out, err = self.sh("gpu_data_id")
+        self.assertEqual((code, out), (0, "%s,%s" % ("0" * 39 + "7", "0" * 39 + "7")))
+
+
+class DriversSignalTests(unittest.TestCase):
+    """CARBON CNB-1: a SIGINT to the group of `drivers_run` while the client of `compose run` still creates or starts
+    the container (`SIGNAL_DOCKER`). The client is closed first, then the state decides: a container `running` gets
+    the signal and is followed to its removal; `created` or `exited` is removed with `rm -f`; none, nothing."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(os.path.realpath(self.tmp.name))
+        (base / "bin").mkdir()
+        (base / "bin" / "docker").write_text(SIGNAL_DOCKER)
+        (base / "bin" / "docker").chmod(0o755)
+        self.state, self.log = base / "state", base / "docker.log"
+        self.state.mkdir()
+        self.env = {"PATH": "%s:%s" % (base / "bin", os.environ.get("PATH", "/usr/bin:/bin")),
+                    "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log)}
+
+    def interrupt(self, mode, extra=None):
+        import signal
+        import time
+        self.log.write_text("")
+        for f in self.state.iterdir():
+            f.unlink()
+        proc = subprocess.Popen(["sh", "-euc", '. "%s"; COMPOSE_PROJECT_NAME=synthetic; drivers_run drivers sleep 30 '
+                                 '|| echo "exit $?"' % SCRIPT], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, env={**self.env, "FAKE_MODE": mode, **(extra or {})},
+                                start_new_session=True)
+        deadline = time.monotonic() + 10
+        while not (self.state / "ready").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        os.killpg(proc.pid, signal.SIGINT)
+        started = time.monotonic()
+        out, err = proc.communicate(timeout=30)
+        status = self.state / "status"
+        return {"out": out.strip(), "err": err, "seconds": time.monotonic() - started,
+                "status": status.read_text().strip() if status.exists() else "removed",
+                "lines": self.log.read_text().splitlines()}
+
+    def first(self, lines, prefix):
+        return next((i for i, x in enumerate(lines) if x.startswith(prefix)), None)
+
+    def test_a_container_created_and_never_started_is_removed_at_once(self):
+        got = self.interrupt("created")
+        self.assertEqual((got["out"], got["status"]), ("exit 130", "removed"), got)
+        self.assertIsNotNone(self.first(got["lines"], "rm -f synthetic-drivers-"), got)
+        self.assertIsNone(self.first(got["lines"], "kill --signal"), got)
+        self.assertLess(got["seconds"], 10, got)                       # never the 60 s of the removal loop
+
+    def test_a_container_started_while_the_client_closes_gets_the_signal(self):
+        got = self.interrupt("race")
+        lines = got["lines"]
+        self.assertEqual((got["out"], got["status"]), ("exit 130", "removed"), got)
+        self.assertIn("kill-delivered", lines)
+        self.assertNotIn("kill-missed", lines)
+        self.assertLess(lines.index("client-ended"), self.first(lines, "inspect --format {{.State.Status}}"), lines)
+        self.assertIsNotNone(self.first(lines, "kill --signal INT synthetic-drivers-"), lines)
+        self.assertIsNotNone(self.first(lines, "logs -f --since "), lines)
+        self.assertIsNone(self.first(lines, "rm -f"), lines)
+
+    def test_an_exited_container_is_removed_and_none_is_left_alone(self):
+        got = self.interrupt("exited")
+        self.assertEqual((got["out"], got["status"]), ("exit 130", "removed"), got)
+        self.assertIsNotNone(self.first(got["lines"], "rm -f synthetic-drivers-"), got)
+        self.assertIsNone(self.first(got["lines"], "kill --signal"), got)
+        got = self.interrupt("none")
+        self.assertEqual(got["out"], "exit 130", got)
+        self.assertIsNone(self.first(got["lines"], "rm -f"), got)
+        self.assertIsNone(self.first(got["lines"], "kill --signal"), got)
+
+    def test_a_running_container_gets_the_signal_after_the_client_is_closed(self):
+        got = self.interrupt("running")
+        lines = got["lines"]
+        self.assertEqual((got["out"], got["status"]), ("exit 130", "removed"), got)
+        self.assertLess(lines.index("client-ended"), self.first(lines, "kill --signal INT synthetic-drivers-"), lines)
+        self.assertIn("kill-delivered", lines)
+        self.assertIsNone(self.first(lines, "rm -f"), lines)
+
+    def status_readings(self, lines):
+        return [x for x in lines if x.startswith("inspect --format {{.State.Status}} synthetic-drivers-")]
+
+    def test_a_reading_of_the_state_that_fails_once_is_read_again(self):
+        """DELTA-N2: an error of the daemon on the reading of the state is not an absence; read again, `running` gets
+        the signal and is followed to its removal, as without the error."""
+        got = self.interrupt("running", {"FAKE_INSPECT_FAILS": "1"})
+        lines = got["lines"]
+        self.assertEqual((got["out"], got["status"]), ("exit 130", "removed"), got)
+        self.assertEqual(lines.count("inspect-failed"), 1, lines)
+        self.assertLess(lines.index("inspect-failed"), self.first(lines, "kill --signal INT synthetic-drivers-"), lines)
+        self.assertIn("kill-delivered", lines)
+        self.assertIsNone(self.first(lines, "rm -f"), lines)
+        self.assertNotIn("not attested", got["err"])
+
+    def test_a_state_never_read_gets_the_signal_and_the_removal_and_is_said(self):
+        """DELTA-N2: a state that stays unknown gets the signal, the wait for its end and `docker rm -f` all the same;
+        its end is not attested, and stderr says so. The exit code stays 130."""
+        got = self.interrupt("running", {"FAKE_INSPECT_FAILS": "always"})
+        lines = got["lines"]
+        self.assertEqual((got["out"], got["status"]), ("exit 130", "removed"), got)
+        kill, rm = self.first(lines, "kill --signal INT synthetic-drivers-"), self.first(lines, "rm -f synthetic-drivers-")
+        self.assertTrue(kill is not None and rm is not None and kill < rm, lines)
+        self.assertIn("kill-delivered", lines)
+        self.assertIn("cannot be read (Cannot connect to the Docker daemon", got["err"])
+        self.assertIn("is not attested (state: unreadable", got["err"])
+        self.assertGreater(len(self.status_readings(lines)), 1, lines)            # read again, not taken as absent
+        self.assertLess(got["seconds"], 25, got)                                  # bounded readings, no 60 s wait
+
+    def test_a_real_absence_is_left_alone_as_before(self):
+        """DELTA-N2: the answer of the daemon that no such container exists (Docker 29.10) is an absence: one reading,
+        no signal, no removal, nothing on stderr."""
+        got = self.interrupt("none")
+        lines = got["lines"]
+        self.assertEqual(got["out"], "exit 130", got)
+        self.assertEqual(len(self.status_readings(lines)), 1, lines)
+        self.assertIsNone(self.first(lines, "kill --signal"), lines)
+        self.assertIsNone(self.first(lines, "rm -f"), lines)
+        self.assertNotIn("drivers:", got["err"])
+
+
 class RestartReportTests(PreflightTests):
     """The note of the supervision on A2-M2: the restart policy stays (`unless-stopped`), so a service that leaves
     with an error is started again for ever; `make status`, and `make up` after its wait, name it with its count of

@@ -49,7 +49,7 @@ class Base(unittest.TestCase):
             conn.execute("INSERT INTO gpu_sessions (arm_id, owner, gpu_preset, provider, resource, url, ledger_path, "
                          "env_file, key_env, origin, a_cents, w_s, t_arm, until, state, created, updated) VALUES "
                          "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                         (arm_id, "local", "runpod-serverless-volume-dc", "runpod", resource, RUNPOD_URL, str(ledger),
+                         (arm_id, "local", inst.jobs["runpod"]["gpu_preset"], "runpod", resource, RUNPOD_URL, str(ledger),
                           str(inst.env), '["RUNPOD_API_KEY"]', "job", "40.00", 1703, 1.8e9, 1.8e9 + 1703, state, now, now))
         return arm_id
 
@@ -130,7 +130,7 @@ class TestRecovery(Base):
         references close the window."""
         inst = Instance(self, state={"armed": True})
         arm_id = self.left(inst, "open")
-        inst.servers.write_text(json.dumps({"servers": {"rp": {"kind": "runpod", "preset": "runpod-serverless-volume-dc",
+        inst.servers.write_text(json.dumps({"servers": {"rp": {"kind": "runpod", "preset": inst.preset_name,
                                                                "resource": "other", "url": "https://ep7.api.runpod.ai"}}}))
         moved = inst.root / "moved-ledger"
         from dataclasses import replace
@@ -187,7 +187,7 @@ class TestRecovery(Base):
     def test_an_orphan_left_by_the_command_line(self):
         inst = Instance(self, state={"armed": True})
         ledger = spend.Ledger.file(inst.ledger_dir / spend.LEDGER)
-        inst.ledger_dir.mkdir()
+        inst.ledger_dir.mkdir(exist_ok=True)
         with ledger.locked() as locked:
             row = serverspend.arm(locked, ledger.path, "runpod", "mdf-surya", RUNPOD_URL, "30", 1.8e9, "200", RATE, 1.7e9)
         w = inst.worker()

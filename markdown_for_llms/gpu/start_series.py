@@ -324,7 +324,7 @@ class Series:
         self.log_path = self.environ.get(wl.LOG_ENV)
         if a.gpu and not self.log_path:
             raise Refused("--gpu reads the GPU in the log of the session (%s)" % wl.LOG_ENV)
-        self.watch = dv.Watch(self.prov, clock, sleep, extra_ok=True, tolerate=(pv.ProviderError,))
+        self.watch = dv.Watch(self.prov, clock, sleep, extra_ok=True, tolerate=(pv.ProviderError,), describe=pv.closed)
         self.inputs = list(a.input)                 # MFL045 c2: one for every start, or one per cold start
         self.out_dir = Path(a.out) if a.out else Path(a.spend_ledger).parent / "starts" / self.arm["arm_id"]
         self.live = dv.Live()
@@ -345,7 +345,7 @@ class Series:
         try:
             s, _ = self.watch.read()
         except pv.ProviderError as exc:
-            self.watch.read_errors.append(str(exc)[:200])
+            self.watch.read_errors.append(pv.closed(exc))
             return None
         return s
 
@@ -693,13 +693,13 @@ def main(argv=None, **inject):
     except EngineError as exc:
         emit({"code": exc.code.value, "detail": exc.detail})
         return 2
-    except pv.ProviderError as exc:
-        emit({"code": "provider_error", "detail": str(exc)})
+    except pv.ProviderError as exc:                                  # MFL050 (f): its closed fields
+        emit(dict({"code": "provider_error"}, **pv.closed(exc)))
         return 4
     try:
         return dv.run_driver(s.run, s.live, emit)          # SIGINT and SIGTERM: the result so far
-    except pv.ProviderError as exc:
-        emit({"code": "provider_error", "detail": str(exc)})
+    except pv.ProviderError as exc:                                  # MFL050 (f): its closed fields
+        emit(dict({"code": "provider_error"}, **pv.closed(exc)))
         return 4
 
 

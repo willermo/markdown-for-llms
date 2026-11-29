@@ -68,9 +68,12 @@ def op_rest(prov, args, until):
     out = {"state": prov.state()}
     if prov.provider == "runpod":
         ep = prov.endpoint()
-        checks = providers.pin_checks(ep, *prov.pin_facts(), preset=args.get("preset"))
+        checks = providers.pin_checks(ep, *prov.pin_facts(args.get("preset")), preset=args.get("preset"))
         out.update(pins_failed=providers.invariant_failures(checks), url=_canonical(prov.url),
                    endpoint_id=ep.get("id"))                   # the follower of the worker logs reads by it
+        mounts = (ep.get("mounts") or {}).get("global") or []
+        if providers.is_global(args.get("preset")) and len(mounts) == 1 and isinstance(mounts[0], dict):
+            out["global_volume"] = mounts[0].get("volumeId")   # MFL056: compared with the receipt of the volume
     return out
 
 
@@ -132,8 +135,11 @@ def op_balance(prov, args, until):
 
 
 def make(request):
-    """The provider of the request, with its keys read by name from its env file (`providers.make`)."""
-    return providers.make(request["provider"], request["resource"], request["env_file"])
+    """The provider of the request, with its keys read by name from its env file (`providers.make`); the GPU preset of
+    the request (MFL056), so that every reading of the child, not only `rest` and `arm`, has the profile of its volume."""
+    preset = (request.get("args") or {}).get("preset")
+    return providers.make(request["provider"], request["resource"], request["env_file"],
+                          preset=preset if isinstance(preset, dict) else None)
 
 
 def watch_parent(parent):

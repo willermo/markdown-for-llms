@@ -16,6 +16,28 @@
     runpod_endpoint.py --env-file F releases --name N
     runpod_endpoint.py --env-file F delete --name N
 
+MFL056 (plan r3.2 §3-§7, App. C, H.3), the RunPod presets on a global volume; `--preset NAME` (a preset of
+`gpu/data/presets.json`, `designed` ones included: their first live run passes from here):
+
+    runpod_endpoint.py --env-file F catalog --clouds
+    runpod_endpoint.py --env-file F create --preset P --name BASE [--dry-run]       (BASE-<6 hex>, new at every creation)
+    runpod_endpoint.py --env-file F {align,verify-pins} --name N [--preset P]
+    runpod_endpoint.py --env-file F populate --name N --preset P [--interrupt-after-bytes B]   (inside session.py)
+    runpod_endpoint.py --env-file F verify-volume --name N --preset P --receipts-dir D          (inside session.py)
+    runpod_endpoint.py --env-file F probe-placement --name N --preset P                         (inside session.py)
+    runpod_endpoint.py --env-file F delete-volume --preset P --confirm VOLUME --receipts-dir D
+    runpod_endpoint.py --env-file F billing --since ISO --until ISO [--endpoint N ...]
+
+`populate` on a global volume does not stop at the first 200 of `/v1/models`: it asks `/v1/models` every 15 s and
+reads the log of the session until the `mdf_volume` line of the cache copied to the volume (`phase` `cache`), or a
+negative outcome, within 900 s of readiness and 60 s before the end of the window. `verify-volume` is a cold start
+without a download: it writes the receipt that lets the product arm for a conversion, only after the lines `verify`
+and `tree` of an admitted worker and readiness. Both stop at the first `mdf_placement_refused` of the log;
+`probe-placement` does not (App. C.7): it is the client that dies of P2g, and judges the refused branch by the starts
+of the module (`placement_starts`), the readings every 10 s with `no_unhealthy` and the zero of `workers.max` that
+RunPod sets by itself (`PlacementJudge`); a gap of the follower in the log (a failed reading of the logs or of the
+workers) makes it undetermined, never positive.
+
 REST v2 only (https://api.runpod.io/v2), GraphQL only for the balance; the key (`RUNPOD_API_KEY`)
 comes from the env file and goes only into the Authorization header. Secure Cloud: the REST v2 has
 no cloud field for serverless endpoints (plan r1 point 2); the endpoint is limited to the data
@@ -105,6 +127,8 @@ from decimal import Decimal
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -117,6 +141,7 @@ import providers as pv  # noqa: E402
 import worker_logs as wl  # noqa: E402
 
 from markdown_for_llms.bench import serverspend, spend  # noqa: E402
+from markdown_for_llms.gpu import presets as gp  # noqa: E402
 
 READY_WITHIN_S = 960            # W1 900 s plus the margin of RUNPOD_INIT_TIMEOUT
 READY_POPULATE_S = 1800         # the populate with the download: readiness from the arm (prompt N4c §3)
@@ -141,6 +166,22 @@ ABANDON_POLL_S = 0.5
 AFTER_LOAD_WATCH_S = 30
 AFTER_LOAD_EVERY_S = 10
 RUNNING_MIN = 24                # App. D, r3 §5.3: vllm:num_requests_running at least so many during the load
+# MFL056 (App. C.5, C.7): the cache of the populate, the verification, the refused branch at a dead client
+CACHE_WAIT_S = 900              # the line of the cache within so long of readiness
+CACHE_GET_S = 15                # a GET of /v1/models so often while waiting: the idle timeout of 60 s never comes
+CACHE_END_MARGIN_S = 60         # and 60 s before the end of the window
+PLACEMENT_FAULTS = ("placement-refused-exit", "placement-refused-stay")
+MAX_STARTS = {"exit": 5, "stay": 1}
+MAX_LIFE_S = 990                # the life of a worker of the module: W1 plus the idle and its tail (C.6)
+QUIET_S = 600
+PROBE_READ_S = 10
+PROBE_GET_S = 15
+REFUSAL_WITHIN_S = 900
+SUFFIX_BYTES = 3                # D7: BASE-<6 hex digits>
+SYSTEM_OPEN = re.compile(r"^(create container|start container)\b")
+SYSTEM_CLOSE = re.compile(r"^(stop container|remove container)\b")
+INERT_VOLUME = ("mdf_volume_missing", "mdf_volume_unverified", "mdf_volume_corrupt", "mdf_volume_write_failed",
+                "mdf_download_failed")
 
 
 def out(obj):
@@ -156,7 +197,9 @@ class Driver:
         self.a, self.clock, self.sleep = a, clock, sleep
         self.environ = os.environ if environ is None else environ
         self.key = pv.read_key(a.env_file, "RUNPOD_API_KEY")
-        self.rp = rp or pv.RunPod(self.key, getattr(a, "name", None), transport=transport, clock=clock, sleep=sleep)
+        self.preset = preset_of(getattr(a, "preset", None))           # MFL056: None without --preset, as today
+        self.rp = rp or pv.RunPod(self.key, getattr(a, "name", None), transport=transport, clock=clock, sleep=sleep,
+                                  preset=self.preset)
         self.transport = transport
         self.live = dv.Live()                   # the result so far, printed on a signal (c7.13)
         # c7.19: the workers of the log of the session, rule (a) and the extra workers
@@ -181,6 +224,8 @@ class Driver:
 
     # --- read-only ----------------------------------------------------------------------------
     def catalog(self):
+        if getattr(self.a, "clouds", False):
+            return self.catalog_clouds()
         dcs = self.rp.call("GET", "/catalog/datacenters").get("dataCenters") or []
         gpus = self.rp.call("GET", "/catalog/gpus").get("gpus") or []
         pool = [g for g in gpus if g.get("pool") == pv.POOL]
@@ -213,6 +258,11 @@ class Driver:
     # --- create and delete ----------------------------------------------------------------------
     def create(self):
         a = self.a
+        if self.preset is not None:
+            return self.create_preset()
+        if not a.data_center:
+            out({"code": "invalid_setting", "detail": "create: --data-center, or --preset"})
+            return 2
         if self.rp.exists(a.name):
             out({"create": a.name, "exists": True})
             return 0
@@ -238,19 +288,27 @@ class Driver:
         if s["armed"] or s["busy"]:
             raise pv.ProviderError("align: %s is armed or busy" % self.a.name)
         ep = self.rp.endpoint(refresh=True)
+        # MFL056 (CARBON-R3-C2): the invariant pins of the profile asked (the preset, else that of MFL033), before any
+        # PATCH: an endpoint of another profile is never touched
+        failed = pv.invariant_failures(self.rp.pins(ep)[0])
+        if failed:
+            out({"align": self.a.name, "refused": failed, "patched": [], "ok": False,
+                 "detail": "outside the invariant pins of its profile: align cannot change them"})
+            return 6
+        base = pv.global_env(self.preset) if pv.is_global(self.preset) else pv.base_env()
         body = {}
         if not pv.gpu_ok(ep.get("gpu")):
             body["gpu"] = {"minCudaVersion": pv.CUDA_MIN}
         if ep.get("workers") != pv.workers_block(0):
             body["workers"] = pv.workers_block(0)
-        if ep.get("env") != pv.base_env():
-            body["env"] = pv.base_env()
+        if ep.get("env") != base:
+            body["env"] = base
         if ep.get("flashboot") != "OFF":                  # MFL045 c3: its value at rest (A7)
             body["flashboot"] = "OFF"
         if body:
             self.rp.patch(body)
         ep = self.rp.endpoint(refresh=True)
-        ok = (pv.gpu_ok(ep.get("gpu")) and ep.get("workers") == pv.workers_block(0) and ep.get("env") == pv.base_env()
+        ok = (pv.gpu_ok(ep.get("gpu")) and ep.get("workers") == pv.workers_block(0) and ep.get("env") == base
               and ep.get("flashboot") == "OFF")
         out({"align": self.a.name, "patched": sorted(body), "gpu": ep.get("gpu"), "workers": ep.get("workers"),
              "flashboot": ep.get("flashboot"), "env_bytes": len(json.dumps(ep.get("env") or {})), "ok": ok})
@@ -270,7 +328,10 @@ class Driver:
         ep = self.rp.endpoint()
         template = ep.get("templateId")
         self.rp.call("DELETE", "/serverless/" + ep["id"])
-        result, code = {"delete": self.a.name, "state_before": s, "template": None}, 0
+        # MFL056 (MFL050 h): an endpoint that `create` made is born from the image: no template of ours to look for,
+        # never a list of the templates, never a volume
+        result, code = {"delete": self.a.name, "state_before": s, "template": None,
+                        "origin": "template" if template else "image"}, 0
         if template:
             try:
                 self.rp.call("DELETE", "/templates/" + template)
@@ -313,7 +374,7 @@ class Driver:
                 try:
                     w.read(no_unhealthy=True, no_restart=True)
                 except pv.ProviderError as exc:
-                    read_errors.append(str(exc)[:200])
+                    read_errors.append(pv.closed(exc))
                 except dv.Violation as exc:
                     broken["guarantee"] = exc.guarantee
                     return str(exc)
@@ -347,6 +408,8 @@ class Driver:
         return r
 
     def populate(self):
+        if pv.is_global(self.preset):
+            return self.populate_global()
         arm = self.arm_row()
         if arm is None:
             out({"code": "invalid_setting", "detail": "populate runs inside session.py run (no arm row)"})
@@ -372,7 +435,7 @@ class Driver:
                     try:
                         w.read()
                     except pv.ProviderError as exc:        # a failed reading is not a criterion
-                        read_errors.append(str(exc)[:200])
+                        read_errors.append(pv.closed(exc))
                 left = deadline - self.clock()
                 if left <= 0:
                     raise dv.Violation("not ready within %d s of the arm" % round(deadline - float(arm["t_arm"])))
@@ -402,11 +465,14 @@ class Driver:
         """The readings of a driver; a worker outside the data center of the endpoint is a criterion
         violated (N4b §2). With `s1` (c7.19) the extra workers are admitted and the log judged; since
         c7.20 the criteria that break no guarantee are facts, and a failed reading is one too."""
-        dcs = self.rp.endpoint().get("dataCenterIds")
+        ep = self.rp.endpoint()
+        dcs = ep.get("dataCenterIds")
+        if pv.is_global(self.preset):                       # MFL056: the data centers admitted by the arm
+            dcs = [x for x in str((ep.get("env") or {}).get("MDF_DATA_CENTERS") or "").split(",") if x] or dcs
         if s1:
             self.live.watch = dv.Watch(self.rp, self.clock, self.sleep, data_centers=dcs, extra_ok=True,
                                        judge=self.judge_reading, after_read=self.log_check, on_fact=self.fact_row,
-                                       tolerate=(pv.ProviderError,))
+                                       tolerate=(pv.ProviderError,), describe=pv.closed)
         else:
             self.live.watch = dv.Watch(self.rp, self.clock, self.sleep, data_centers=dcs)
         return self.live.watch
@@ -445,8 +511,8 @@ class Driver:
         try:
             return w.read(**criteria)
         except pv.ProviderError as exc:
-            w.read_errors.append(str(exc)[:200])
-            self.fact("read_error", len(w.read_errors), detail=str(exc)[:200], t=round(self.clock(), 3))
+            w.read_errors.append(pv.closed(exc))
+            self.fact("read_error", len(w.read_errors), error=pv.closed(exc), t=round(self.clock(), 3))
             return None
 
     def settled(self, listed):
@@ -720,7 +786,7 @@ class Driver:
                     try:
                         w.read(no_unhealthy=True, no_restart=True)
                     except pv.ProviderError as exc:          # a failed reading is not a criterion
-                        read_errors.append(str(exc)[:200])
+                        read_errors.append(pv.closed(exc))
                     self.sleep(10)
             except dv.Violation as exc:
                 violation = str(exc)
@@ -980,8 +1046,8 @@ class Driver:
                 self.log_check()
                 return
             except pv.ProviderError as exc:
-                w.read_errors.append(str(exc)[:200])
-                self.fact("read_error", len(w.read_errors), detail=str(exc)[:200], t=round(self.clock(), 3))
+                w.read_errors.append(pv.closed(exc))
+                self.fact("read_error", len(w.read_errors), error=pv.closed(exc), t=round(self.clock(), 3))
                 self.sleep(10)
         raise dv.Inconclusive("no final reading before the window of A-FB")
 
@@ -1059,7 +1125,7 @@ class Driver:
             out({"delete_not_done": self.a.name, "reason": "a worker on a disarmed endpoint (G1): disarmed again, "
                  "deleting the endpoint is Davide's decision"})
         except pv.ProviderError as exc:
-            out({"disarm_failed": str(exc)})
+            out({"disarm_failed": pv.closed(exc)})
 
     def hold_command(self):
         """The command wrapped by the session of fault-e: one valid request, then wait."""
@@ -1095,8 +1161,8 @@ class Driver:
                     try:
                         s, _ = w.read(allow_workers=False)
                     except pv.ProviderError as exc:          # c7.20: a failed reading is a fact
-                        w.read_errors.append(str(exc)[:200])
-                        self.fact("read_error", len(w.read_errors), detail=str(exc)[:200], t=round(self.clock(), 3))
+                        w.read_errors.append(pv.closed(exc))
+                        self.fact("read_error", len(w.read_errors), error=pv.closed(exc), t=round(self.clock(), 3))
                         self.sleep(min(60, max(1, end - self.clock())))
                         continue
                     if s.get("workers_max") != 0:
@@ -1120,8 +1186,11 @@ class Driver:
             if not self.rp.exists(self.a.name):
                 return 0
             return self.zero_finally()
-        except (dv.Violation, pv.ProviderError) as exc:
+        except dv.Violation as exc:
             out({"stop": "no zero after the driver", "detail": str(exc)})
+            return None
+        except pv.ProviderError as exc:                              # MFL050 (f): its closed fields
+            out({"stop": "no zero after the driver", "error": pv.closed(exc)})
             return None
 
     def fault_e(self):
@@ -1257,6 +1326,730 @@ class Driver:
              "billing": billing})
         return 0
 
+    # --- MFL056: the presets on a global volume -----------------------------------------------------------------
+    def catalog_clouds(self):
+        """P0 (H.6): the pool in the catalogue for the Secure and the Community clouds, the data centers each lists, the
+        restricted list S(RTX A5000) - C and the wide one, the union of S(t) - C, and the volume tiers of every data
+        center. Read only; no balance."""
+        secure, community = self.rp.catalog_gpus("SECURE"), self.rp.catalog_gpus("COMMUNITY")
+        dcs = self.rp.call("GET", "/catalog/datacenters").get("dataCenters") or []
+
+        def pool(reading):
+            return [{k: g.get(k) for k in ("id", "secure", "community", "availability", "price", "dataCenters")}
+                    for g in reading or [] if isinstance(g, dict) and g.get("pool") == pv.POOL]
+
+        def listed(g):
+            return sorted({d.get("id") for d in g.get("dataCenters") or [] if isinstance(d, dict)})
+        s_by = {g["id"]: listed(g) for g in pool(secure)}
+        c_all = pv.catalog_listed(community)
+        res = {"pool": pv.POOL, "secure": pool(secure), "community": pool(community),
+               "secure_by_type": s_by, "community_union": sorted(c_all) if c_all is not None else None,
+               "complete": pv.catalog_listed(secure) is not None and c_all is not None,
+               "data_centers": [{k: d.get(k) for k in ("id", "region", "networkVolumeTypes", "compliance")} for d in dcs]}
+        if res["complete"]:
+            c = set(c_all)
+            res["restricted"] = [d for d in s_by.get("NVIDIA RTX A5000", []) if d not in c]
+            res["wide"] = sorted({d for ds in s_by.values() for d in ds} - c)
+            res["both_clouds"] = sorted({d for ds in s_by.values() for d in ds} & c)
+        out(res)
+        return 0 if res["complete"] else 6
+
+    def create_preset(self):
+        """D6, D7 (§6): the volume of the preset created when missing, reused when there, an error when two; then the
+        endpoint, disarmed, under BASE-<6 hex>, a new name at every creation; the entry of servers.json. On a network
+        volume the volume and the data center of the preset."""
+        a, p = self.a, self.preset
+        name = "%s-%s" % (a.name, secrets.token_hex(SUFFIX_BYTES))
+        for _ in range(5):
+            if not self.rp.exists(name):
+                break
+            name = "%s-%s" % (a.name, secrets.token_hex(SUFFIX_BYTES))
+        else:
+            raise pv.ProviderError("create: no free name for %s" % a.name)
+        glob = pv.is_global(p)
+        vname = p["volume"]["name"]
+        vols = [v for v in self.rp.volumes(p) if v.get("name") == vname]
+        if len(vols) > 1:
+            raise pv.ProviderError("create: %d volumes named %s: one only" % (len(vols), vname))
+        if not glob and vols and vols[0].get("dataCenter") != p["data_center"]:
+            raise pv.ProviderError("create: the volume %s is not in %s" % (vname, p["data_center"]))
+        vol_body = {"name": vname} if glob else {"name": vname, "size": p["volume"]["size_gb"],
+                                                 "dataCenter": p["data_center"], "type": p["volume"]["class"]}
+        route = "/global-volumes" if glob else "/network-volumes"
+        if a.dry_run:
+            body = pv.create_body(name, "<volume>", p["data_center"], preset=p)
+            out({"dry_run": True, "name": name, "volume": vols[0] if vols else {"create": route, "body": vol_body},
+                 "endpoint": dict(body, env="<base env, %d keys>" % len(body["env"]))})
+            return 0
+        try:
+            vol = vols[0] if vols else self.rp.call("POST", route, body=vol_body)
+        except pv.ProviderError as exc:
+            out(dict({"create": name, "volume_created": False,
+                      "stop": "volumes:write refused (D10): stop for Davide" if exc.http == 403 else None},
+                     **pv.closed(exc)))
+            return 4
+        ep = self.rp.call("POST", "/serverless", body=pv.create_body(name, vol["id"], p["data_center"], preset=p))
+        out({"create": name, "preset": a.preset, "endpoint": ep.get("id"), "volume": vol.get("id"),
+             "volume_created": not vols, "origin": "image", "data_centers": ep.get("dataCenterIds"),
+             "workers": ep.get("workers"),
+             "servers_json": {"kind": "runpod", "preset": a.preset, "resource": name,
+                              "url": "https://%s.api.runpod.ai" % ep.get("id"), "key_env": ["RUNPOD_API_KEY"]}})
+        return 0
+
+    def receipts_dir(self):
+        d = getattr(self.a, "receipts_dir", None)
+        if not d:
+            raise pv.ProviderError("--receipts-dir: the directory of the receipts of the volumes")
+        return d
+
+    def volume_id(self):
+        mounts = (self.rp.endpoint().get("mounts") or {}).get("global") or []
+        return mounts[0].get("volumeId") if len(mounts) == 1 and isinstance(mounts[0], dict) else None
+
+    def session_log(self):
+        path = self.environ.get(wl.LOG_ENV)
+        return path, SessionLog()
+
+    def populate_global(self):
+        """App. C.5: the populate of a global volume, its readiness, then the wait for the line of the cache."""
+        a = self.a
+        arm = self.arm_row()
+        if arm is None:
+            out({"code": "invalid_setting", "detail": "populate runs inside session.py run (no arm row)"})
+            return 2
+        levers = str(arm.get("levers") or "").split(",")
+        if not arm.get("allow_download") or "compile-cache-populate" not in levers:
+            out({"code": "invalid_setting", "detail": "populate of a global volume: --allow-download and the lever "
+                 "compile-cache-populate"})
+            return 2
+        removed = pv.remove_receipt(self.receipts_dir(), self.preset)
+        t_arm, until = float(arm["t_arm"]), float(arm["until"])
+        deadline = t_arm + READY_POPULATE_S
+        path, log = self.session_log()
+        rules = wl.StartRules() if path else None
+        inf, w = self.inference(), self.watch(s1=True)
+        res = self.live.res = {"populate": a.name, "preset": a.preset, "receipt_removed": removed,
+                               "deadline_from_arm_s": round(deadline - t_arm, 1), "worker_log": bool(path)}
+        tries, last_read, outcome = inf.start_wait(), None, None
+        try:
+            while True:
+                stop = self.volume_stop(path, log, rules)
+                if stop:
+                    raise dv.Violation(stop)
+                cut = self.interrupted(log, getattr(a, "interrupt_after_bytes", None))
+                if cut is not None:
+                    res["interrupted"] = cut
+                    outcome = "interrupted"
+                    break
+                if last_read is None or self.clock() - last_read >= POPULATE_READ_EVERY_S:
+                    last_read = self.clock()
+                    self.read_quiet(w, no_unhealthy=True)
+                left = deadline - self.clock()
+                if left <= 0:
+                    raise dv.Violation("not ready within %d s of the arm" % READY_POPULATE_S)
+                r = inf.attempt(timeout=min(POPULATE_GET_S, left))
+                if r.get("edge"):
+                    res["edge"] = r["edge"]
+                    raise dv.Violation("refused at the edge: HTTP %d" % r["status"])
+                body = r.get("body")
+                ids = [m.get("id") for m in body.get("data", [])] if isinstance(body, dict) else []
+                if r.get("status") == 200 and dv.MODEL in ids:
+                    self.t_ready = self.clock()
+                    res["ready"] = {"ready": True, "since_arm_s": round(self.clock() - t_arm, 1)}
+                    break
+                self.sleep(5)
+            if outcome is None:
+                outcome = self.wait_cache(inf, w, log, path, rules, until, res)
+        except dv.Violation as exc:
+            res["violation"] = str(exc)
+            outcome = "negative"
+        res.update(tries=len(tries), readings=len(w.readings), read_errors=w.read_errors,
+                   volume=self.volume_summary(log), facts=list(self.facts))
+        res["outcome"] = outcome
+        out(res)
+        return 0 if outcome in ("cache", "interrupted") else 6
+
+    def wait_cache(self, inf, w, log, path, rules, until, res):
+        """After readiness: a GET every CACHE_GET_S (never an interval of 60 s without one) and the log, until the line
+        of the cache, a negative outcome, CACHE_WAIT_S after readiness or 60 s before the end of the window."""
+        end = min(self.t_ready + CACHE_WAIT_S, until - CACHE_END_MARGIN_S)
+        gets, gap = 0, 0.0
+        last_get = self.clock()
+        while True:
+            stop = self.volume_stop(path, log, rules)
+            if stop:
+                raise dv.Violation(stop)
+            caches = [e for e in log.events("mdf_volume") if e.get("phase") == "cache" and "use" not in e]
+            if caches:
+                c = caches[-1]
+                res["cache"] = {k: c.get(k) for k in ("ok", "sha256", "bytes", "seconds", "gpu", "reason", "worker")}
+                res["cache_wait"] = {"gets": gets, "max_gap_s": round(gap, 1)}
+                if c.get("ok"):
+                    return "cache"
+                raise dv.Violation("the cache was not written to the volume: %s" % c.get("reason"))
+            if self.clock() >= end:
+                res["cache_wait"] = {"gets": gets, "max_gap_s": round(gap, 1)}
+                raise dv.Violation("no line of the cache within %d s of readiness" % round(end - self.t_ready))
+            inf.attempt(timeout=CACHE_GET_S)
+            gets += 1
+            now = self.clock()
+            gap, last_get = max(gap, now - last_get), now
+            self.read_quiet(w, no_unhealthy=True)
+            self.sleep(max(0.0, CACHE_GET_S - (self.clock() - now)))
+
+    def volume_stop(self, path, log, rules):
+        """The fast stop of `populate` and `verify-volume`: the first `mdf_placement_refused`, an inert mode of the
+        volume, a stop of `worker_logs.StartRules`; None while none came."""
+        if not path:
+            return None
+        try:
+            log.feed(path)
+        except OSError as exc:
+            return "the log of the session cannot be read: %s" % type(exc).__name__
+        refused = log.events("mdf_placement_refused")
+        if refused:
+            r = refused[0]
+            self.fact("worker_refused", r.get("worker"), worker=r.get("worker"), code=r.get("code"),
+                      data_center=r.get("data_center"), since_arm=r.get("since_arm"))
+            return "the worker %s was refused by its data center (%s)" % (r.get("worker"), r.get("code"))
+        inert = [e for e in log.events("mdf_inert") if e.get("code") in INERT_VOLUME]
+        if inert:
+            return "the volume: %s" % inert[0]["code"]
+        if rules is not None:
+            return rules.feed(path)
+        return None
+
+    @staticmethod
+    def interrupted(log, limit):
+        """P2a (`--interrupt-after-bytes N`): the first `fetch` line over N bytes, else None."""
+        if limit is None:
+            return None
+        for e in log.events("mdf_volume"):
+            if e.get("phase") == "fetch" and (e.get("bytes") or 0) > limit:
+                return {"file": e.get("file"), "bytes": e.get("bytes"), "since_arm": e.get("since_arm")}
+        return None
+
+    @staticmethod
+    def volume_summary(log):
+        """The `mdf_volume` lines of the session by phase, without the progress of the fetches."""
+        lines = [e for e in log.events("mdf_volume") if not (e.get("phase") == "fetch" and e.get("step") == "progress")]
+        return {"lines": lines[-80:], "placement": log.events("mdf_placement")[-5:],
+                "refused": log.events("mdf_placement_refused")[-5:], "gpu": log.events("mdf_gpu")[-3:]}
+
+    def verify_volume(self):
+        """P2v, P3v (App. C.5): a cold start without a download; the receipt only after the lines `verify` and `tree`
+        of an admitted worker, its caches verified on their content, and readiness from the copied weights."""
+        a = self.a
+        arm = self.arm_row()
+        if arm is None or not pv.is_global(self.preset):
+            out({"code": "invalid_setting", "detail": "verify-volume runs inside session.py run --preset (a preset on "
+                 "a global volume)"})
+            return 2
+        if arm.get("allow_download"):
+            out({"code": "invalid_setting", "detail": "verify-volume is a start without a download"})
+            return 2
+        receipts = self.receipts_dir()
+        t_arm = float(arm["t_arm"])
+        path, log = self.session_log()
+        rules = wl.StartRules() if path else None
+        inf, w = self.inference(), self.watch(s1=True)
+        res = self.live.res = {"verify_volume": a.name, "preset": a.preset, "worker_log": bool(path)}
+        receipt, outcome = None, "negative"
+        try:
+            if not path:
+                raise dv.Violation("no log of the session: the volume cannot be verified")
+            r = self.ready_volume(inf, w, log, path, rules, t_arm + READY_WITHIN_S)
+            res["ready"] = r
+            doc = self.receipt_doc(log, arm)
+            res["checks"] = doc.pop("_checks")
+            receipt = str(pv.write_receipt(receipts, self.preset, doc))
+            res["receipt"] = {k: doc[k] for k in ("volume_name", "manifest_sha256", "caches", "inventory_sha256",
+                                                    "data_center", "gpu", "verified_at")}
+            outcome = "verified"
+        except dv.Violation as exc:
+            res["violation"] = str(exc)
+            res["receipt_removed"] = pv.remove_receipt(receipts, self.preset)
+        res.update(receipt_path=receipt, outcome=outcome, readings=len(w.readings), read_errors=w.read_errors,
+                   volume=self.volume_summary(log), facts=list(self.facts))
+        out(res)
+        return 0 if outcome == "verified" else 6
+
+    def ready_volume(self, inf, w, log, path, rules, deadline):
+        tries, last_read = inf.start_wait(), None
+        while True:
+            stop = self.volume_stop(path, log, rules)
+            if stop:
+                raise dv.Violation(stop)
+            if last_read is None or self.clock() - last_read >= READY_READ_EVERY_S:
+                last_read = self.clock()
+                self.read_quiet(w, no_unhealthy=True)
+            left = deadline - self.clock()
+            if left <= 0:
+                raise dv.Violation("not ready within %d s of the arm" % READY_WITHIN_S)
+            r = inf.attempt(timeout=min(READY_GET_S, left))
+            if r.get("edge"):
+                raise dv.Violation("refused at the edge: HTTP %d" % r["status"])
+            body = r.get("body")
+            ids = [m.get("id") for m in body.get("data", [])] if isinstance(body, dict) else []
+            if r.get("status") == 200 and dv.MODEL in ids:
+                self.t_ready = self.clock()
+                log.feed(path)
+                return {"ready": True, "tries": len(tries)}
+            self.sleep(5)
+
+    def receipt_doc(self, log, arm):
+        """The receipt from the lines of the one worker that served: admitted, sentinel ok, `verify` ok with the manifest
+        of this checkout, `tree` without extraneous files, the caches of the levers verified on content."""
+        served = [e for e in log.events("mdf_volume") if e.get("phase") == "verify" and e.get("ok")]
+        if not served:
+            raise dv.Violation("no line verify of the volume: never a receipt without it")
+        worker = served[-1]["worker"]
+        placed = [e for e in log.events("mdf_placement", worker) if e.get("admitted")]
+        trees = [e for e in log.events("mdf_volume", worker) if e.get("phase") == "tree"]
+        sentinel = [e for e in log.events("mdf_volume", worker) if e.get("phase") == "sentinel"]
+        checks = {"admitted": bool(placed), "tree": bool(trees) and trees[-1].get("extraneous") == 0,
+                  "sentinel": bool(sentinel) and sentinel[-1].get("state") == "ok",
+                  "manifest": served[-1].get("manifest_sha256") == pv.weights_sha256()}
+        if not all(checks.values()):
+            raise dv.Violation("the volume is not verified: %s" % sorted(k for k, v in checks.items() if not v))
+        named = [x.partition(":")[2] for x in str(arm.get("levers") or "").split(",") if x.startswith("compile-cache:")]
+        caches = sorted({e.get("sha256") for e in log.events("mdf_volume", worker)
+                         if e.get("phase") == "cache" and e.get("ok") and e.get("use") and e.get("sha256") in named})
+        gpu = log.events("mdf_gpu", worker)
+        vid = self.volume_id()
+        if vid is None:
+            raise dv.Violation("the endpoint mounts no single global volume")
+        return {"volume_id": vid, "volume_name": self.preset["volume"]["name"],
+                "manifest_sha256": served[-1]["manifest_sha256"], "caches": caches,
+                "inventory_sha256": trees[-1].get("inventory_sha256"), "worker": worker,
+                "data_center": placed[-1].get("data_center"), "gpu": (gpu[-1].get("names") if gpu else None),
+                "arm_id": arm.get("arm_id"), "verified_at": iso(self.clock()), "_checks": checks}
+
+    def probe_placement(self):
+        """P2g (App. C.7): the client that dies after the refusal; the module docstring and `PlacementJudge`."""
+        a = self.a
+        arm = self.arm_row()
+        if arm is None or not pv.is_global(self.preset) or (arm.get("fault") or "") not in PLACEMENT_FAULTS:
+            out({"code": "invalid_setting", "detail": "probe-placement runs inside session.py run --preset (a preset on "
+                 "a global volume) with --fault placement-refused-exit or placement-refused-stay"})
+            return 2
+        path = self.environ.get(wl.LOG_ENV)
+        if not path:
+            out({"code": "invalid_setting", "detail": "probe-placement counts the starts in the log of the session"})
+            return 2
+        behaviour = arm["fault"].rpartition("-")[2]
+        t_arm, until = float(arm["t_arm"]), float(arm["until"])
+        judge = PlacementJudge(behaviour, t_arm, until, arm["rate"], arm.get("tail_s") or 0)
+        log = SessionLog()
+        inf, w = self.inference(), self.watch(s1=True)
+        res = self.live.res = {"probe_placement": a.name, "behaviour": behaviour, "t_arm": t_arm, "until": until,
+                               "deadline_t0_s": round(judge.deadline - t_arm, 1), "rows": judge.rows}
+        verdict, last_read = None, None
+        inf.start_wait()
+        try:
+            while True:                                 # 1. until the first refusal: a GET every 15 s
+                log.feed(path)
+                if log.events("mdf_placement_refused"):
+                    break
+                if self.clock() - t_arm >= REFUSAL_WITHIN_S:
+                    verdict = ("undetermined", "no refusal within %d s of the arm" % REFUSAL_WITHIN_S)
+                    break
+                t = self.clock()
+                inf.attempt(timeout=PROBE_GET_S)
+                if last_read is None or self.clock() - last_read >= PROBE_READ_S:
+                    last_read = self.clock()
+                    got = self.read_quiet(w, no_unhealthy=True)
+                    if got is not None and judge.armed is None and got[0].get("workers_max") is not None:
+                        judge.armed = judge.armed_max = max(1, got[0]["workers_max"])     # the max of the arm
+                self.sleep(max(0.0, PROBE_GET_S - (self.clock() - t)))
+            refused = log.events("mdf_placement_refused")
+            res["refusal"] = refused[0] if refused else None
+            patches = []
+            call = self.rp.call
+
+            def counted(method, route, *args, **kwargs):          # the PATCHes of this provider after the refusal
+                if method == "PATCH":
+                    patches.append({"route": route, "t": round(self.clock(), 3)})
+                return call(method, route, *args, **kwargs)
+            self.rp.call = counted
+            while verdict is None:                      # 2. no request, no PATCH, no disarm: readings only
+                t = self.clock()
+                try:
+                    reading, _ = w.read(no_unhealthy=True)
+                except pv.ProviderError as exc:
+                    w.read_errors.append(pv.closed(exc))
+                    reading = None
+                except dv.Violation as exc:
+                    verdict = ("negative", str(exc))
+                    break
+                log.feed(path)
+                starts = placement_starts(log.entries, now_s=t - t_arm)
+                verdict = judge.step(t, reading, starts, len(patches))
+                if verdict is not None:
+                    break
+                nxt = t + PROBE_READ_S
+                if judge.t0 is not None:
+                    nxt = min(nxt, judge.t0 + QUIET_S)
+                self.sleep(max(0.0, nxt - self.clock()))
+            res["patches_after_refusal"] = patches
+        except dv.Violation as exc:
+            verdict = ("negative", str(exc))
+        starts = placement_starts(log.entries, now_s=self.clock() - t_arm)
+        res.update(outcome=verdict[0], reason=verdict[1], starts=starts,
+                   t0_since_arm_s=None if judge.t0 is None else round(judge.t0 - t_arm, 1),
+                   cents_estimate=judge.rows[-1]["cents"] if judge.rows else None,
+                   placement=self.placement_facts(log, w), read_errors=w.read_errors, facts=list(self.facts))
+        out(res)
+        return {"positive": 0, "negative": 6}.get(verdict[0], dv.INCONCLUSIVE_EXIT)
+
+    def placement_facts(self, log, w):
+        """D3: the data center the worker read (`mdf_placement`) and the one of the REST API, for every worker."""
+        api = {}
+        for r in w.readings:
+            for x in (r["state"].get("workers") or []):
+                if x.get("data_center"):
+                    api[x.get("id")] = x.get("data_center")
+        rows = []
+        for e in log.events("mdf_placement"):
+            rows.append({"worker": e.get("worker"), "since_arm": e.get("since_arm"), "data_center": e.get("data_center"),
+                         "api_data_center": api.get(e.get("worker")), "admitted": e.get("admitted"),
+                         "runpod_variables": e.get("runpod_variables"),
+                         "match": e.get("data_center") is not None and e.get("data_center") == api.get(e.get("worker"))})
+        return {"workers": rows, "d3_stop": bool(rows) and not all(r["match"] for r in rows)}
+
+    def delete_volume(self):
+        """D6: the global volume of the preset, only with `--confirm` its name, never while an endpoint mounts it; the
+        receipt goes with it. RunPod deletes it for good (its data too)."""
+        a, p = self.a, self.preset
+        if not pv.is_global(p) or a.confirm != p["volume"]["name"]:
+            out({"code": "invalid_setting", "detail": "delete-volume --preset P --confirm <the name of its volume>"})
+            return 2
+        vols = [v for v in self.rp.volumes(p) if v.get("name") == p["volume"]["name"]]
+        if len(vols) != 1:
+            out({"delete_volume": a.confirm, "found": len(vols), "deleted": False})
+            return 6
+        vid = vols[0]["id"]
+        mounting = []
+        for e in self.rp.endpoints():
+            ep = self.rp.call("GET", "/serverless/" + e["id"])
+            if vid in [m.get("volumeId") for m in (ep.get("mounts") or {}).get("global") or [] if isinstance(m, dict)]:
+                mounting.append(ep.get("name"))
+        if mounting:
+            out({"delete_volume": a.confirm, "deleted": False, "mounted_by": mounting})
+            return 6
+        self.rp.call("DELETE", "/global-volumes/" + vid)
+        out({"delete_volume": a.confirm, "deleted": True, "receipt_removed": pv.remove_receipt(self.receipts_dir(), p)})
+        return 0
+
+    BILLING_PARTS = ("podGpuAmount", "podCpuAmount", "podDiskAmount", "serverlessGpuAmount", "serverlessCpuAmount",
+                     "serverlessDiskAmount", "storageStandardAmount", "storageHighPerformanceAmount", "endpointAmount",
+                     "clusterGpuAmount", "clusterDiskAmount", "clusterNetworkingAmount")
+
+    def billing(self):
+        """D9 (§7, H.7): the hourly records of the network volumes, of the whole account and of the endpoints named,
+        on the same closed hours; amounts as decimal strings; an hour without a record is "no record", never 0;
+        `serverlessFeeAmount` reported, never summed; the residual of the total over its listed parts. No division."""
+        a = self.a
+        since, until = a.since, a.until
+        now = datetime.fromtimestamp(self.clock(), timezone.utc)
+        hours = closed_hours(since, until, now)
+        params = {"startTime": since, "endTime": until, "bucketSize": "hour"}
+        nv = self.rp.call("GET", "/billing/network-volumes", params=params)
+        total = self.rp.call("GET", "/billing", params=params)
+        res = {"billing": {"since": since, "until": until, "closed_hours": hours},
+               "network_volumes": by_hour(nv.get("records"), hours, ("totalAmount", "standardAmount",
+                                                                     "highPerformanceAmount"), "networkVolumeId"),
+               "total": by_hour(total.get("records"), hours, ("totalAmount", "serverlessFeeAmount")
+                                + self.BILLING_PARTS)}
+        for hour, row in res["total"].items():
+            if row == "no record":
+                continue
+            for rec in row:
+                parts = sum((Decimal(rec[k]) for k in self.BILLING_PARTS if rec.get(k) is not None), Decimal(0))
+                rec["residual"] = str(Decimal(rec["totalAmount"]) - parts) if rec.get("totalAmount") is not None else None
+                fee = rec.get("serverlessFeeAmount")
+                rec["residual_with_fee"] = (str(Decimal(rec["totalAmount"]) - parts - Decimal(fee))
+                                            if fee is not None and rec.get("totalAmount") is not None else None)
+        res["endpoints"] = {}
+        for name in a.endpoint or []:
+            ep = self.rp.endpoint(name)
+            rows = self.rp.call("GET", "/billing/serverless", params=dict(params, serverlessId=ep["id"]))
+            res["endpoints"][name] = by_hour(rows.get("records"), hours, ("amount", "totalAmount", "gpuAmount",
+                                                                          "cpuAmount", "diskAmount"), "serverlessId")
+        out(res)
+        return 0
+
+
+class SessionLog(wl.Tail):
+    """Every line of the log of the session read so far, parsed (`worker_logs.parse`): the volume lines, the gate, the
+    starts of the module (MFL056)."""
+
+    def __init__(self):
+        super().__init__()
+        self.entries = []
+
+    def feed(self, path):
+        for text in self.lines(path):
+            e = wl.parse(text)
+            if e is not None:
+                self.entries.append(e)
+        return self.entries
+
+    def events(self, name, worker=None):
+        """The JSON events `name` of the workers (never the lines of the session), each with its worker and time."""
+        return [dict(e["event"], worker=e["worker"], since_arm=e["since_arm"]) for e in self.entries
+                if e["event"] is not None and e["source"] != "session" and e["event"].get("event") == name
+                and (worker is None or e["worker"] == worker)]
+
+
+def placement_starts(entries, now_s=None):
+    """The starts of the boot module on each worker of a window, from the lines of the log of the session (App. C.7,
+    point 3; one function for the driver and for the observer of P2g). A start opens at its `mdf_placement` line, or
+    before it at "create container" or "start container" of the same worker (the `mdf_placement` that follows is the
+    same start); it closes at the first of `mdf_placement_exit`, "stop container", "remove container", a new start on
+    the same worker and the worker listed outside RUNNING (GONE included). The silence of the log closes nothing. The
+    life of a worker runs from its first opening to its last closing (to `now_s`, seconds since the arm, while a start is
+    open), counted once. A worker listed without a container has no start: a fact, not a sign. A system line that opens,
+    or an `mdf_placement`, is the same start while its container has written nothing else (create, then start, then the
+    gate); after a line of the container, it is a new start (on 20/11 the restart came after the lines of the first).
+
+    `gaps` (SOL-DIFF-B1, C.7 point 3): the holes in what the follower read, each a reason never to judge the count
+    complete: every `follower_error` of the session (`where` `logs`, a stream of a worker failed, or `workers`, a listing
+    failed), and a worker whose log ended (`logs_gone`) before any line of its own was read."""
+    workers, order, gaps, read = {}, [], [], set()
+
+    def rec(wid):
+        if wid not in workers:
+            workers[wid] = {"starts": 0, "open": None, "placed": False, "ran": False, "first_s": None, "last_s": None,
+                            "closes": []}
+            order.append(wid)
+        return workers[wid]
+
+    def open_(r, t, placed, why):
+        r["starts"] += 1
+        r["open"], r["placed"], r["ran"] = t, placed, placed
+        r["first_s"] = t if r["first_s"] is None else r["first_s"]
+        r["opens"] = r.get("opens", []) + [[t, why]]
+
+    def close(r, t, why):
+        if r["open"] is None:
+            return
+        r["open"], r["placed"], r["ran"] = None, False, False
+        r["last_s"] = t
+        r["closes"].append([t, why])
+
+    for e in entries:
+        if e is None:
+            continue
+        if e.get("source") == "session":
+            kind = (e.get("event") or {}).get("event")
+            if kind == "follower_error":
+                gaps.append({"since_arm": e.get("since_arm"), "where": e["event"].get("where"),
+                             "error": e["event"].get("error")})
+            elif kind == "logs_gone" and e.get("worker") not in read:
+                gaps.append({"since_arm": e.get("since_arm"), "where": "logs", "worker": e.get("worker"),
+                             "error": "never_read"})
+        elif e.get("worker") not in (None, "", "-"):
+            read.add(e["worker"])
+        if e.get("since_arm") is None or e.get("worker") in (None, "", "-"):
+            continue
+        wid, t, source, line = e["worker"], e["since_arm"], e.get("source"), e.get("line") or ""
+        ev = e.get("event") or {}
+        name = ev.get("event") if source != "session" else None
+        if source == "system" and SYSTEM_OPEN.match(line):
+            r = rec(wid)
+            if r["open"] is not None and not r["ran"]:
+                continue                                 # the same start: its container has written nothing yet
+            close(r, t, "new start")
+            open_(r, t, False, line.split(" for ")[0][:40])
+        elif source == "system" and SYSTEM_CLOSE.match(line):
+            if wid in workers:
+                close(workers[wid], t, line.split(" ")[0] + " " + line.split(" ")[1])
+        elif name == "mdf_placement":
+            r = rec(wid)
+            if r["open"] is not None and not r["placed"]:
+                r["placed"] = r["ran"] = True
+            else:
+                close(r, t, "new start")
+                open_(r, t, True, "mdf_placement")
+        elif name == "mdf_placement_exit":
+            if wid in workers:
+                close(workers[wid], t, "mdf_placement_exit")
+        elif source == "session" and ev.get("event") == "worker" and wid in workers:
+            if str(ev.get("status") or "").upper() != "RUNNING":
+                close(workers[wid], t, "listed %s" % ev.get("status"))
+        elif source == "container" and wid in workers and workers[wid]["open"] is not None:
+            workers[wid]["ran"] = True                   # the container of this start has run
+    out_ = {}
+    for wid in order:
+        r = workers[wid]
+        end = r["open"] if r["open"] is not None else r["last_s"]
+        if r["open"] is not None and now_s is not None:
+            end = now_s
+        life = None if r["first_s"] is None or end is None else round(end - r["first_s"], 1)
+        out_[wid] = {"starts": r["starts"], "open": r["open"] is not None, "first_s": r["first_s"],
+                     "last_s": r["last_s"], "life_s": life, "opens": r.get("opens", []), "closes": r["closes"]}
+    return {"workers": out_, "starts": sum(r["starts"] for r in out_.values()),
+            "open": [w for w, r in out_.items() if r["open"]], "gaps": gaps}
+
+
+def gap_text(gaps):
+    """The reason of an outcome undetermined by the gaps of `placement_starts`: their kinds, counted."""
+    kinds = {}
+    for g in gaps:
+        k = "%s %s" % (g.get("where"), g.get("error"))
+        kinds[k] = kinds.get(k, 0) + 1
+    return ", ".join("%s x%d" % (k, n) for k, n in sorted(kinds.items()))
+
+
+class PlacementJudge:
+    """The outcome of P2g (App. C.7 points 4-5 with the errata E-2 and E-3 of the run). `step` takes one reading of the
+    state (or None when it failed), the starts of `placement_starts` and the PATCHes counted after the refusal, and
+    gives None while the outcome is open, else ("positive" | "negative" | "undetermined", reason).
+
+    - negative: a start on a worker other than the first (a replacement); more starts than MAX_STARTS of the behaviour
+      (5 with exit, 1 with stay); the life of a worker over MAX_LIFE_S; `workers.max` over that of the arm; no T0 by the
+      deadline `until - QUIET_S`, never moved; in the quiet a start, a worker RUNNING or `workers.max` not 0 again;
+    - undetermined: a reading missing or without `workers.max`, a PATCH of ours after the refusal, the window over
+      before the outcome, a worker INITIALIZING at the end of the quiet (E-3), a gap of the follower in the log
+      (`placement_starts` `gaps`: a failed reading of the logs or of the workers, C.7 point 3; SOL-DIFF-B1);
+    - positive: RunPod set `workers.max` exactly to 0 by itself, in a complete reading with every start closed and no
+      worker RUNNING, by the deadline (T0); then QUIET_S of complete readings with `workers.max` 0, no start, no RUNNING,
+      ended by `until`, and no worker INITIALIZING or RUNNING at its end. UNHEALTHY suspends nothing (the facts of the
+      Watch). A `workers.max` lower and not 0 is a fact: the probe waits for 0 until the deadline.
+
+    Each row holds the time, the states, `workers.max`, the version, the starts and the lives, and the estimate of the
+    time component of the ledger in cents, `_up((t - t_arm + tail_s) x rate x 100)` (E-2: the precision of the ledger);
+    the canonical close stays `serverspend.unclean_cents`."""
+
+    def __init__(self, behaviour, t_arm, until, rate, tail_s, armed_max=1):
+        self.behaviour, self.t_arm, self.until = behaviour, float(t_arm), float(until)
+        self.rate, self.tail = Decimal(str(rate)), Decimal(str(tail_s))
+        self.deadline = self.until - QUIET_S
+        self.armed_max, self.armed = armed_max, None
+        self.first, self.t0, self.t0_starts = None, None, None
+        self.rows, self.reduced = [], []
+
+    def cents(self, t):
+        return serverspend._up((Decimal(str(t)) - Decimal(str(self.t_arm)) + self.tail) * self.rate * 100)
+
+    def row(self, t, reading, starts):
+        r = {"t": round(t, 3), "since_arm_s": round(t - self.t_arm, 1), "cents": str(self.cents(t)),
+             "starts": starts["starts"], "open": list(starts["open"]),
+             "lives": {w: x["life_s"] for w, x in starts["workers"].items()}}
+        if reading is not None:
+            r.update(workers_max=reading.get("workers_max"), version=reading.get("version"),
+                     summary=reading.get("summary"), states=[[x.get("id"), x.get("status"), x.get("data_center")]
+                                                             for x in reading.get("workers") or []])
+        self.rows.append(r)
+        return r
+
+    def step(self, t, reading, starts, patches):
+        self.row(t, reading, starts)
+        if t >= self.until:
+            return "undetermined", "the window ended before the outcome"
+        if patches:
+            return "undetermined", "a PATCH of this provider after the refusal"
+        if starts.get("gaps"):                          # SOL-DIFF-B1: a log not read whole proves no count
+            return "undetermined", "a gap in the log of the follower: %s" % gap_text(starts["gaps"])
+        if reading is None or reading.get("workers_max") is None:
+            return "undetermined", "a reading missing or without workers.max"
+        workers = list(starts["workers"])
+        if self.first is None and workers:
+            self.first = workers[0]
+        if [x for x in workers if x != self.first]:
+            return "negative", "a start on another worker than %s (a replacement)" % self.first
+        if starts["starts"] > MAX_STARTS[self.behaviour]:
+            return "negative", "%d starts with %s (at most %d)" % (starts["starts"], self.behaviour,
+                                                                    MAX_STARTS[self.behaviour])
+        lives = [x["life_s"] for x in starts["workers"].values() if x["life_s"] is not None]
+        if lives and max(lives) > MAX_LIFE_S:
+            return "negative", "the life of a worker over %d s" % MAX_LIFE_S
+        wmax = reading["workers_max"]
+        if wmax > self.armed_max:
+            return "negative", "workers.max %s over that of the arm" % wmax
+        running = pv.running_count(reading)
+        if self.t0 is None:
+            if 0 < wmax < self.armed_max and not self.reduced:
+                self.reduced.append(round(t - self.t_arm, 1))     # a fact: lower, not 0
+            if wmax == 0 and not starts["open"] and running == 0 and t <= self.deadline:
+                self.t0, self.t0_starts = t, starts["starts"]
+                return None
+            if t > self.deadline:
+                return "negative", "workers.max not set to 0 by RunPod by the deadline (+%d s)" % round(
+                    self.deadline - self.t_arm)
+            return None
+        if wmax != 0:
+            return "negative", "workers.max %s again in the quiet" % wmax
+        if starts["starts"] != self.t0_starts or starts["open"]:
+            return "negative", "a start in the quiet"
+        if running:
+            return "negative", "a worker RUNNING in the quiet"
+        if t - self.t0 >= QUIET_S:
+            states = [str(x.get("status") or "").upper() for x in reading.get("workers") or []]
+            if "INITIALIZING" in states:
+                return "undetermined", "a worker INITIALIZING at the end of the quiet (E-3)"
+            return "positive", "workers.max set to 0 by RunPod at +%.1f s, then %d s of quiet" % (
+                self.t0 - self.t_arm, QUIET_S)
+        return None
+
+
+def combine_placement(driver, observer):
+    """P2g: the outcome of the driver, undetermined when the observer counted other starts on the workers, or when the
+    log of either one has a gap (`placement_starts` `gaps`, SOL-DIFF-B1), even with the same counts."""
+    d = {w: x["starts"] for w, x in (driver.get("starts") or {}).get("workers", {}).items()}
+    o = {w: x["starts"] for w, x in (observer.get("starts") or {}).get("workers", {}).items()}
+    gaps = {k: list((v.get("starts") or {}).get("gaps") or []) for k, v in (("driver", driver), ("observer", observer))}
+    if d != o:
+        return {"outcome": "undetermined", "reason": "the driver and the observer counted other starts",
+                "driver": d, "observer": o, "gaps": gaps}
+    for who in ("driver", "observer"):
+        if gaps[who]:
+            return {"outcome": "undetermined", "reason": "a gap in the log of the follower of the %s: %s" % (
+                who, gap_text(gaps[who])), "driver": d, "observer": o, "gaps": gaps}
+    return {"outcome": driver.get("outcome"), "reason": driver.get("reason"), "driver": d, "observer": o, "gaps": gaps}
+
+
+def preset_of(name):
+    """The RunPod preset named by `--preset`, or None; ProviderError for an unknown one or one of another provider."""
+    if not name:
+        return None
+    table = gp.load()
+    if name not in table or table[name]["provider"] != "runpod":
+        raise pv.ProviderError("--preset: %s is not a RunPod preset of gpu/data/presets.json" % name)
+    return table[name]
+
+
+def closed_hours(since, until, now):
+    """The whole UTC hours from `since` to `until` (ISO), only those already over at `now`."""
+    def parse(text):
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(timezone.utc)
+    start, end = parse(since).replace(minute=0, second=0, microsecond=0), parse(until)
+    out_, h = [], start
+    while h.timestamp() + 3600 <= min(end.timestamp(), now.timestamp()):
+        out_.append(h.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        h = datetime.fromtimestamp(h.timestamp() + 3600, timezone.utc)
+    return out_
+
+
+def by_hour(records, hours, fields, key=None):
+    """{hour: [record...] | "no record"} on the closed hours, the amounts as decimal strings (never floats)."""
+    found = {}
+    for r in records or []:
+        if not isinstance(r, dict):
+            continue
+        t = str(r.get("startTime") or "")
+        try:
+            hour = datetime.fromisoformat(t.replace("Z", "+00:00")).astimezone(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            continue
+        row = {k: (None if r.get(k) is None else str(Decimal(str(r.get(k))))) for k in fields}
+        if key:
+            row[key] = r.get(key)
+        found.setdefault(hour, []).append(row)
+    return {h: found.get(h, "no record") for h in hours}
+
 
 def _alive(pid):
     try:
@@ -1276,13 +2069,22 @@ def parser():
     ap = argparse.ArgumentParser(prog="runpod_endpoint.py", description=__doc__.split("\n\n")[0])
     ap.add_argument("--env-file", required=True)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("catalog")
+    q = sub.add_parser("catalog")
+    q.add_argument("--clouds", action="store_true")               # MFL056: both clouds, the lists of P0 (H.6)
+    in_session = ("populate", "probe-negative", "probe-valid", "fault-test", "concurrency", "verify-volume",
+                  "probe-placement")
     for name in ("create", "align", "verify-pins", "populate", "probe-negative", "probe-valid", "fault-test", "observe",
-                 "fault-e", "read-history", "delete", "hold", "concurrency", "releases"):
+                 "fault-e", "read-history", "delete", "hold", "concurrency", "releases", "verify-volume",
+                 "probe-placement"):
         q = sub.add_parser(name)
         q.add_argument("--name", required=True)
-        if name in ("populate", "probe-negative", "probe-valid", "fault-test", "concurrency"):
+        if name in in_session or name in ("create", "align", "verify-pins", "delete"):
+            q.add_argument("--preset")                            # MFL056: a GPU preset of gpu/data/presets.json
+        if name in in_session:
             q.add_argument("--spend-ledger")                      # passed by the session: the arm row
+            q.add_argument("--receipts-dir")                      # MFL056: passed by the session with --preset
+        if name == "populate":
+            q.add_argument("--interrupt-after-bytes", type=int)   # MFL056, P2a: a fetch line over N bytes ends it
         if name == "concurrency":
             q.add_argument("--input", required=True)
             q.add_argument("--n", type=int, default=32)
@@ -1290,7 +2092,7 @@ def parser():
             q.add_argument("--abandon", type=int, default=0)
             q.add_argument("--probe-while-busy", action="store_true")
         if name == "create":
-            q.add_argument("--data-center", required=True)
+            q.add_argument("--data-center")                       # without --preset (MFL033); a preset names its own
             q.add_argument("--dry-run", action="store_true")
         if name == "fault-test":
             q.add_argument("--phase", required=True, choices=("A", "B", "D", "A-FB"))
@@ -1308,6 +2110,14 @@ def parser():
             q.add_argument("--since", required=True)
         if name == "hold":
             q.add_argument("--marker", required=True)
+    q = sub.add_parser("delete-volume")                           # MFL056, D6: never automatic
+    q.add_argument("--preset", required=True)
+    q.add_argument("--confirm", required=True)
+    q.add_argument("--receipts-dir", required=True)
+    q = sub.add_parser("billing")                                 # MFL056, D9: read only
+    q.add_argument("--since", required=True)
+    q.add_argument("--until", required=True)
+    q.add_argument("--endpoint", action="append")
     return ap
 
 
@@ -1324,10 +2134,12 @@ def main(argv=None, **inject):
         fn = {"catalog": d.catalog, "create": d.create, "align": d.align, "verify-pins": d.verify, "populate": d.populate,
               "probe-negative": d.probe_negative, "probe-valid": d.probe_valid, "fault-test": d.fault_test,
               "observe": d.observe, "fault-e": d.fault_e, "read-history": d.read_history, "delete": d.delete,
-              "hold": d.hold_command, "concurrency": d.concurrency, "releases": d.releases}[a.cmd]
+              "hold": d.hold_command, "concurrency": d.concurrency, "releases": d.releases,
+              "verify-volume": d.verify_volume, "probe-placement": d.probe_placement, "delete-volume": d.delete_volume,
+              "billing": d.billing}[a.cmd]
         return dv.run_driver(fn, d.live, out)                 # SIGINT and SIGTERM: the result so far (c7.13)
-    except pv.ProviderError as exc:
-        out({"code": "provider_error", "detail": str(exc)})
+    except pv.ProviderError as exc:                                  # MFL050 (f): its closed fields
+        out(dict({"code": "provider_error"}, **pv.closed(exc)))
         return 4
 
 

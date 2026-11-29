@@ -107,6 +107,11 @@ if cfg.get("follower"):
     def follower(session, path):
         return FakeFollower(path, cfg["follower"])
 
+if json.loads(Path(cfg["state"]).read_text()).get("profile") == "global":
+    # MFL056: the twin on the global preset (`gpu_harness.global_profile`): the same presets in this process too
+    from markdown_for_llms.gpu import presets as global_presets
+    GLOBAL_TABLE = gpu_harness.global_table()
+    global_presets.load = lambda path=None: GLOBAL_TABLE
 settings = Settings(**cfg["settings"])
 clocks = lifecycle.Clocks()
 w = Worker(settings, env_file=cfg["env_file"],

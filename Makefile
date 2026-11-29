@@ -50,7 +50,7 @@ BIN ?= $(HOME)/.local/bin
 UP_WAIT ?= 180
 
 .PHONY: help builder images test check test-components up down restart rebuild status logs prepare install-cli bench clean clean-archive \
-	gpu-prepare gpu-up gpu-down server-prepare server-up server-down
+	gpu-prepare gpu-up gpu-down server-prepare server-up server-down runpod runpod-session run-tool run-tool-tests
 
 help: ## list the commands
 	@awk -F':.*## ' '/^[a-z][a-z-]*:.*## / { printf "  make %-16s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -177,6 +177,39 @@ bench: ## run the bench of the local routes in a container (BENCH="..." gives ot
 	[ -n "$$($(TOOLS) ps --status running -q launcher 2> /dev/null)" ] \
 	  || { echo "bench: the product is not running: run make up" >&2; exit 1; }; \
 	$(TOOLS) run --rm -T --no-deps bench mdf bench $(BENCH)
+
+# The drivers of the rented GPUs of RunPod in a container of the product (MFL056): `make up` first. Nothing is built
+# here. The env file is checked on its current path before compose_environment reads it, as in `make up`, and before
+# each `compose run` mounts it; the image must hold the data of this checkout (`gpu/driver_entry.py`).
+ARGS ?=
+DIR ?=
+TOOL ?=
+DRIVERS_READY = set -eu; . scripts/env-preflight.sh; gpu_env_ready "$(ENV)"; compose_environment "$(ENV)"; gpu_drivers_ready
+runpod: ## RunPod endpoints and volumes of the GPU presets, after make up (ARGS="create --preset NAME --name N --dry-run")
+	@$(DRIVERS_READY); \
+	drivers_run drivers python -I -B -m markdown_for_llms.gpu.driver_entry runpod \
+	  --keys-file /run/mdf/env --ledger-dir /state/gpu-ledger --expect-data "$$(gpu_data_id)" -- $(ARGS)
+
+runpod-session: ## a session around a paid command on RunPod, after make up (ARGS="run --preset NAME --name N --cap-usd 0.30 -- verify-volume")
+	@$(DRIVERS_READY); \
+	drivers_run drivers python -I -B -m markdown_for_llms.gpu.driver_entry session \
+	  --keys-file /run/mdf/env --ledger-dir /state/gpu-ledger \
+	  --spend-cap-usd "$$(env_value "$(ENV)" MDF_GPU_CAP_USD_RUNPOD)" --expect-data "$$(gpu_data_id)" -- $(ARGS)
+
+run-tool: ## a tool of a run under temp/, in a container, after make up (DIR=temp/<run> TOOL=<a file of DIR/tools> ARGS="...")
+	@$(DRIVERS_READY); run_tool_dirs "$(DIR)" "$(TOOL)"; \
+	drivers_run -v "$$mdf_tool_dir:/run/mdf/tool:ro" -v "$$mdf_tool_out:/run/mdf/out" drivers \
+	  python -I -B "/run/mdf/tool/$(TOOL)" --keys-file /run/mdf/env --out /run/mdf/out $(ARGS)
+
+# The tests of the tools of a run: no env file, no compose, no network, no key; the image `engine` of `make up`.
+run-tool-tests: ## the tests of the tools of a run under temp/, without network and keys (DIR=temp/<run>)
+	@set -eu; . scripts/env-preflight.sh; run_tool_dirs "$(DIR)" tests; \
+	docker image inspect $(IMAGE):engine > /dev/null 2>&1 || { echo "run-tool-tests: no image $(IMAGE):engine: run make up" >&2; exit 1; }; \
+	mkdir -p "$(DIR)/checks"; out="$(DIR)/checks/run-tool-tests-$$(date -u +%Y%m%dT%H%M%SZ).txt"; code=0; \
+	docker run --rm --network none --read-only --tmpfs /tmp --user "$$(id -u):$$(id -g)" --memory 1g --memory-swap 1g \
+	  --pids-limit 256 --cap-drop ALL --security-opt no-new-privileges --label mdf.project=markdown-for-llms \
+	  -v "$$mdf_tool_dir:/run/mdf/tool:ro" $(IMAGE):engine python -I -B /run/mdf/tool/tests/run.py > "$$out" 2>&1 || code=$$?; \
+	cat "$$out"; echo "run-tool-tests: $$out, exit $$code"; exit $$code
 
 # `mdf` on the PATH: a three-line file that runs bin/mdf of THIS checkout by its absolute path. When the checkout
 # is moved or removed the file says so (exit 127): run `make install-cli` again from the new place.

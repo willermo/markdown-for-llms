@@ -255,5 +255,77 @@ class TestTheFollowerOfModal(Nowhere):
         self.assertIs(seen[0]["stderr"], subprocess.DEVNULL)
 
 
+class StrOfAnErrorTests(unittest.TestCase):
+    """MFL050 (f): in the five drivers of the measures (`runpod_endpoint`, `session`, `drivers`, `modal_tasks`,
+    `start_series`; on 21f7bf1 30, 3, 3, 18 and 6 `str(exc)`) the text of an error goes out only when it is ours: str()
+    of an exception only inside an `except` of a class of this code whose text is ours; a `ProviderError` leaves only as
+    `pv.closed(exc)` (its class, `op`, `http` and the text of this code, `local`), never as str(), a `%` or an f-string,
+    `read_errors` of `drivers.Watch` included (a `describe` given by the callers)."""
+
+    FILES = ("runpod_endpoint", "session", "drivers", "modal_tasks", "start_series")
+    OURS = {"dv.Violation", "Violation", "dv.Inconclusive", "Inconclusive", "Stop", "dv.Stop", "Interrupted", "Refused",
+            "StartFailed"}
+
+    @staticmethod
+    def handlers(name):
+        import ast
+        tree = ast.parse((ROOT / "markdown_for_llms" / "gpu" / (name + ".py")).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler) and node.name:
+                types = node.type.elts if isinstance(node.type, ast.Tuple) else [node.type]
+                yield node, {ast.unparse(t) for t in types}
+
+    def test_str_of_an_error_only_when_its_text_is_ours(self):
+        import ast
+        for name in self.FILES:
+            for handler, types in self.handlers(name):
+                for n in ast.walk(handler):
+                    texted = None
+                    if (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("str", "repr")
+                            and n.args and isinstance(n.args[0], ast.Name) and n.args[0].id == handler.name):
+                        texted = n
+                    elif isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mod) and any(
+                            isinstance(x, ast.Name) and x.id == handler.name        # the error itself, not its class
+                            for x in (n.right.elts if isinstance(n.right, ast.Tuple) else [n.right])):
+                        texted = n
+                    elif isinstance(n, ast.FormattedValue) and isinstance(n.value, ast.Name) \
+                            and n.value.id == handler.name:
+                        texted = n
+                    if texted is None:
+                        continue
+                    with self.subTest(module=name, line=texted.lineno, types=sorted(types)):
+                        self.assertLessEqual(types, self.OURS)
+
+    def test_a_provider_error_leaves_by_its_closed_fields(self):
+        import ast
+        for name in self.FILES:
+            for handler, types in self.handlers(name):
+                if not any(t.endswith("ProviderError") for t in types):
+                    continue
+                for n in ast.walk(handler):
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "str":
+                        with self.subTest(module=name, line=n.lineno):
+                            self.assertFalse(n.args and isinstance(n.args[0], ast.Name) and n.args[0].id == handler.name)
+
+    def test_the_watch_describes_a_failed_reading_by_the_closed_fields(self):
+        import drivers as dv
+        err = pv.ProviderError("RunPod GET /serverless/x: HTTP 500", op="runpod.get", http=500, remote="the body")
+
+        class Failing:
+            def state(self):
+                raise err
+        ticks = iter(range(0, 100, 3))
+        w = dv.Watch(Failing(), clock=lambda: float(next(ticks)), sleep=lambda s: None, tolerate=(pv.ProviderError,),
+                     describe=pv.closed)
+        w.for_seconds(5, every=1.0)
+        self.assertEqual(w.read_errors, [{"class": "ProviderError", "op": "runpod.get", "http": 500,
+                                          "detail": "RunPod GET /serverless/x: HTTP 500"}])
+        self.assertNotIn("the body", json.dumps(w.read_errors))
+        ticks = iter(range(0, 100, 3))
+        bare = dv.Watch(Failing(), clock=lambda: float(next(ticks)), sleep=lambda s: None, tolerate=(pv.ProviderError,))
+        bare.for_seconds(5, every=1.0)
+        self.assertEqual(bare.read_errors, [{"class": "ProviderError"}])
+
+
 if __name__ == "__main__":
     unittest.main()

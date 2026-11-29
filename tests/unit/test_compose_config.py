@@ -65,9 +65,10 @@ class ProductComposeTests(unittest.TestCase):
         cls.services = cls.config["services"]
 
     def test_the_services_of_the_product(self):
-        self.assertEqual(sorted(self.services), ["api", "bench", "cli", "config", "init", "launcher", "nginx", "worker"])
-        self.assertEqual({name for name, s in self.services.items() if s.get("profiles")}, {"cli", "bench"})
-        for name in ("cli", "bench"):
+        self.assertEqual(sorted(self.services), ["api", "bench", "cli", "config", "drivers", "init", "launcher", "nginx",
+                                                 "worker"])
+        self.assertEqual({name for name, s in self.services.items() if s.get("profiles")}, {"cli", "bench", "drivers"})
+        for name in ("cli", "bench", "drivers"):
             self.assertEqual(self.services[name]["profiles"], ["tools"])
         self.assertEqual(sorted(self.config["volumes"]), ["mdf-api", "mdf-cpu-server", "mdf-launcher", "mdf-models", "mdf-run",
                                                           "mdf-settings", "mdf-vllm-models", "mdf-work"])
@@ -82,7 +83,7 @@ class ProductComposeTests(unittest.TestCase):
     def test_networks(self):
         nets = {name: (s.get("network_mode") or sorted(s.get("networks") or {})) for name, s in self.services.items()}
         self.assertEqual(nets, {"init": "none", "config": "none", "launcher": "none", "api": "none", "nginx": ["front"],
-                                "worker": ["egress"], "cli": ["egress"], "bench": ["egress"]})
+                                "worker": ["egress"], "cli": ["egress"], "bench": ["egress"], "drivers": ["egress"]})
         for name, s in self.services.items():
             self.assertNotIn(s.get("network_mode"), ("host", "bridge"), name)
 
@@ -96,7 +97,7 @@ class ProductComposeTests(unittest.TestCase):
         mdf = {name: sorted(v for v in (s.get("environment") or {}) if v.startswith("MDF_")) for name, s in self.services.items()}
         self.assertEqual({name: names for name, names in mdf.items() if names},
                          {"cli": ["MDF_BENCH_CACHE_DIR", "MDF_BENCH_RUNS_DIR"], "bench": ["MDF_BENCH_CACHE_DIR", "MDF_BENCH_RUNS_DIR"],
-                          "nginx": ["MDF_BODY_MIB"]})
+                          "drivers": ["MDF_BENCH_CACHE_DIR", "MDF_BENCH_RUNS_DIR"], "nginx": ["MDF_BODY_MIB"]})
 
     def test_the_env_file_is_mounted_read_only_and_only_where_it_is_read(self):
         seen = {}
@@ -104,7 +105,8 @@ class ProductComposeTests(unittest.TestCase):
             for v in mounts(s, "bind"):
                 if v["source"].endswith("/.env"):
                     seen[name] = (v["target"], v.get("read_only"), (v.get("bind") or {}).get("create_host_path"))
-        self.assertEqual(seen, {name: ("/run/mdf/env", True, False) for name in ("config", "worker", "cli", "bench")})
+        self.assertEqual(seen, {name: ("/run/mdf/env", True, False) for name in ("config", "worker", "cli", "bench",
+                                                                                   "drivers")})
         commands = {name: s.get("command") or [] for name, s in self.services.items()}
         self.assertIn("--keys-file=/run/mdf/env", commands["worker"])
         self.assertIn("--env-file=/run/mdf/settings/settings.env", commands["worker"])
@@ -156,7 +158,7 @@ class ProductComposeTests(unittest.TestCase):
                 self.assertTrue(int(s["pids_limit"]) > 0)
 
     def test_the_one_off_tools_start_nothing_and_the_order_of_the_services(self):
-        for name in ("cli", "bench"):
+        for name in ("cli", "bench", "drivers"):
             self.assertNotIn("depends_on", self.services[name])
             self.assertEqual(self.services[name].get("restart"), "no")
         self.assertEqual(sorted(self.services["worker"]["depends_on"]), ["config", "launcher"])
@@ -164,11 +166,17 @@ class ProductComposeTests(unittest.TestCase):
         self.assertEqual(self.services["api"]["depends_on"]["config"]["condition"], "service_completed_successfully")
         self.assertEqual(self.services["config"]["depends_on"]["init"]["condition"], "service_completed_successfully")
         self.assertEqual(self.services["launcher"]["depends_on"]["init"]["condition"], "service_completed_successfully")
-        self.assertEqual({name: s.get("restart") for name, s in self.services.items() if name not in ("cli", "bench")},
+        self.assertEqual({name: s.get("restart") for name, s in self.services.items()
+                          if name not in ("cli", "bench", "drivers")},
                          {"init": "no", "config": "no", "launcher": "unless-stopped", "api": "unless-stopped",
                           "worker": "unless-stopped", "nginx": "unless-stopped"})
         self.assertEqual((self.services["worker"]["stop_grace_period"], self.services["launcher"]["stop_grace_period"]),
                          ("11m0s", "30s"))
+        # MFL056: the drivers of RunPod are the service cli with the time of the `finally` of a session (700 s)
+        self.assertEqual(self.services["drivers"]["stop_grace_period"], "11m40s")
+        self.assertEqual({k: v for k, v in self.services["drivers"].items() if k != "stop_grace_period"},
+                         {k: v for k, v in self.services["cli"].items() if k != "stop_grace_period"})
+        self.assertNotIn("ports", self.services["drivers"])
 
     def test_what_each_service_sees(self):
         def seen(name):
@@ -319,7 +327,7 @@ class PublicComposeTests(unittest.TestCase):
         cls.services = cls.config["services"]
 
     def test_the_archive_and_the_state_are_named_volumes(self):
-        for name in ("api", "worker", "cli", "bench"):
+        for name in ("api", "worker", "cli", "bench", "drivers"):
             kinds = {v["target"]: (v["type"], v["source"]) for v in mounts(self.services[name]) if v["target"] in ("/data", "/state")}
             self.assertEqual(kinds["/data"], ("volume", "mdf-data"), name)
             if name != "api":

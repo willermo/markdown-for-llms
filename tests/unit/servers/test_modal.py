@@ -1127,7 +1127,9 @@ class TestAbandon(Tasks):
                                        inputs=pv.ProviderError("modal function calls mdf-surya/serve: exit 1 boom"))
         res = lines[-1]
         self.assertEqual(code, 0, res)
-        self.assertEqual(res["abandon"]["inputs"]["error"], "modal function calls mdf-surya/serve: exit 1 boom")
+        # MFL050 (f): the closed fields of the error (`providers.closed`), never its str()
+        self.assertEqual(res["abandon"]["inputs"]["error"], {"class": "ProviderError", "op": None, "http": None,
+                                                             "detail": "modal function calls mdf-surya/serve: exit 1 boom"})
 
 
 class NotHandled(Exception):

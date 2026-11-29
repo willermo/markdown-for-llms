@@ -317,6 +317,13 @@ services:
   bench:
     <<: *cli
 
+  # MFL056: the drivers of the rented GPUs of RunPod (`make runpod`, `make runpod-session`, `make run-tool`): the
+  # service `cli` with the time of the `finally` of a session (the disarm and the zero, up to 600 s): the default stop
+  # of Docker would cut it after 10 s. No port, no privilege, no mount more.
+  drivers:
+    <<: *cli
+    stop_grace_period: 700s
+
   # --- the local GPU (profile `gpu`, MFL051 B): designed and tested with fake servers only -------------------------
   # `make gpu-prepare` once (the pinned vLLM image, 10-20 GB, and the pinned weights of Surya, 1.4 GB, into
   # mdf-vllm-models), then `make gpu-up`. vLLM runs with NO network: the front of gpu/local_front.py, in the same

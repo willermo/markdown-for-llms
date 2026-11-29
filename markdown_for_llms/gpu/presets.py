@@ -1,11 +1,14 @@
 """GPU presets (MFL023 A3; MFL051 B): where and how the inference of the marker-server route runs, on a rented GPU or
 on a GPU of the user.
 
-A preset is an entry of the versioned file `data/presets.json`, with a closed schema (`schema: 1`): a field more or
-less refuses the file (`gpu_preset_invalid`). Fields: `status` (`supported`, `experimental`, `superseded`);
-`superseded_by` and `reason`, strings only with `superseded`, else null; `provider` (`runpod`, `modal`); `mode`
-(`serverless`); `data_center` (null for Modal, which chooses the region); `volume` {`type` `network` or `global`,
-`class` `STANDARD`, `HIGH_PERFORMANCE` or null (Modal), `name`, `size_gb` or null (Modal)}; `gpu` {`group`, a string or
+A preset is an entry of the versioned file `data/presets.json`, with a closed schema (`schema: 2`): a field more or
+less refuses the file (`gpu_preset_invalid`). Fields: `status` (`supported`, `experimental`, `designed`,
+`superseded`); `superseded_by` and `reason`, strings only with `superseded`, else null; `provider` (`runpod`, `modal`);
+`mode` (`serverless`); `data_center` (null for Modal, which chooses the region, and for RunPod on a global volume);
+`data_centers` (MFL056: the data centers of a RunPod preset on a global volume, a list of unique ids, else null);
+`refused_worker` (MFL056: what a worker of a RunPod preset on a global volume does when its data center is not admitted,
+`exit` or `stay`, else null); `volume` {`type` `network` or `global`, `class` `STANDARD`, `HIGH_PERFORMANCE` or null
+(Modal, a global volume), `name`, `size_gb` or null (Modal, a global volume)}; `gpu` {`group`, a string or
 a list in the order of preference, `memory_gb`, `observed`}; `image` (by digest); `model` {`id`, `revision`, `vllm`};
 `server` (`vllm`); `parallel`; `rate` {`usd_per_s`, `source`, `date`}; `levers` {`compile_cache`: the SHA-256 of the
 archives of the compile cache, `arm_ahead_s`: seconds or null}, never another lever (the experimental `snapshot` and
@@ -14,8 +17,10 @@ archives of the compile cache, `arm_ahead_s`: seconds or null}, never another le
 hardware and source).
 
 A preset changes only by review of this file: data center, volume or GPU different from a preset are a new preset
-(D3 of MFL023). A `superseded` preset is read and listed, never enabled; a `global` volume is recognized and refused
-(`gpu_volume_unsupported`, run 4 of the GPU sprint); only `supported` presets on a `network` volume can be enabled.
+(D3 of MFL023). A `superseded` preset is read and listed, never enabled; a `designed` preset (MFL056) was never run
+live: it is listed and refused (`gpu_preset_unverified`); a `global` volume of a provider that has none (Modal) is
+refused (`gpu_volume_unsupported`); `supported` and `experimental` presets can be enabled. An `experimental` preset
+runs and is not measured yet (D5 of MFL056): the API, the CLI and the state of the routes show it.
 
 The providers `local` and `remote` (MFL051 B) are GPUs of the user: the `gpu` profile of compose on this machine, and
 the server of `make server-up` on another machine of the user. They cost nothing, so they have no rate, no volume, no
@@ -33,12 +38,12 @@ from pathlib import Path
 import re
 
 from .codes import (GPU_PRESET_INVALID, GPU_PRESET_NOT_ENABLED, GPU_PRESET_SUPERSEDED, GPU_PRESET_UNKNOWN,
-                    GPU_VOLUME_UNSUPPORTED, GpuError)
+                    GPU_PRESET_UNVERIFIED, GPU_VOLUME_UNSUPPORTED, GpuError)
 
 PATH = Path(__file__).resolve().parent / "data" / "presets.json"
-SCHEMA = 1
+SCHEMA = 2
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-STATUSES = ("supported", "experimental", "superseded")
+STATUSES = ("supported", "experimental", "designed", "superseded")
 PROVIDERS = ("runpod", "modal", "local", "remote")
 # What a provider implies (MFL051 B, App. A of the plan): a pure table, read by the API, the worker and the routes.
 TRAITS = {"runpod": {"costs": True, "arms": True, "leaves_machine": True},
@@ -54,11 +59,15 @@ MODES = {"runpod": "serverless", "modal": "serverless", "local": "server", "remo
 # the seconds that bound a spend: null for a preset that costs nothing
 SPEND_SECONDS = ("cold_start_s", "w1_s", "tail_idle_s", "tail_fault_s", "idle_s")
 VOLUME_TYPES = ("network", "global")
+# MFL056: the providers whose presets may live on a global volume, and what a worker refused by its data center does
+GLOBAL_PROVIDERS = ("runpod",)
+REFUSED_WORKER = ("exit", "stay")
+DATA_CENTER = re.compile(r"[A-Z0-9][A-Z0-9-]{0,63}")
 VOLUME_CLASSES = ("STANDARD", "HIGH_PERFORMANCE")
 SECONDS = ("ready_within", "read_timeout", "page_seconds", "cold_start_s", "w1_s", "tail_idle_s", "tail_fault_s",
            "idle_s")
-FIELDS = ("status", "superseded_by", "reason", "provider", "mode", "data_center", "volume", "gpu", "image", "model",
-          "server", "parallel", "rate", "levers", "seconds", "measures")
+FIELDS = ("status", "superseded_by", "reason", "provider", "mode", "data_center", "data_centers", "refused_worker",
+          "volume", "gpu", "image", "model", "server", "parallel", "rate", "levers", "seconds", "measures")
 MEASURE = ("what", "value", "date", "hardware", "source")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 IMAGE = re.compile(r"[a-z0-9][a-z0-9./_-]{0,200}@sha256:[0-9a-f]{64}")
@@ -109,10 +118,21 @@ def check_preset(name, p, names):
         raise _bad("%s: mode %s" % (name, MODES[p["provider"]]))
     costs = TRAITS[p["provider"]]["costs"]
     modal = p["provider"] == "modal"
-    if (modal or not costs) and p["data_center"] is not None:
-        raise _bad(name + (": Modal chooses the region" if modal else ": a GPU of the user") + ": data_center null")
-    if costs and not modal:
+    glob = is_global(p)
+    if (modal or not costs or glob) and p["data_center"] is not None:
+        raise _bad(name + (": Modal chooses the region" if modal else ": a GPU of the user" if not costs
+                           else ": a global volume has its list, data_centers") + ": data_center null")
+    if costs and not modal and not glob:
         _text(p["data_center"], name + ": data_center", 64)
+    if glob:
+        dcs = p["data_centers"]
+        if (not isinstance(dcs, list) or not dcs or len(set(map(str, dcs))) != len(dcs)
+                or any(not isinstance(x, str) or not DATA_CENTER.fullmatch(x) for x in dcs)):
+            raise _bad(name + ": data_centers, a list of unique data center ids")
+        if p["refused_worker"] not in REFUSED_WORKER:
+            raise _bad(name + ": refused_worker exit or stay")
+    elif p["data_centers"] is not None or p["refused_worker"] is not None:
+        raise _bad(name + ": data_centers and refused_worker only on a global volume of RunPod: null")
     if not costs:
         if p["volume"] is not None:
             raise _bad(name + ": a GPU of the user has no volume of a provider: volume null")
@@ -121,9 +141,10 @@ def check_preset(name, p, names):
         if vol["type"] not in VOLUME_TYPES:
             raise _bad(name + ": volume.type network or global")
         _text(vol["name"], name + ": volume.name", 64)
-        if modal:
+        if modal or vol["type"] == "global":
             if vol["class"] is not None or vol["size_gb"] is not None:
-                raise _bad(name + ": a Modal volume has no class and no size: null")
+                raise _bad(name + (": a Modal volume" if modal else ": a global volume") + " has no class and no size: "
+                           "null")
         else:
             if vol["class"] not in VOLUME_CLASSES:
                 raise _bad(name + ": volume.class STANDARD or HIGH_PERFORMANCE")
@@ -194,7 +215,7 @@ def check_preset(name, p, names):
 
 
 def check(doc):
-    """The presets of the document `doc` ({"schema": 1, "presets": {...}}), validated; `gpu_preset_invalid`."""
+    """The presets of the document `doc` ({"schema": 2, "presets": {...}}), validated; `gpu_preset_invalid`."""
     _keys(doc, ("schema", "presets"), "presets file")
     if doc["schema"] != SCHEMA or isinstance(doc["schema"], bool):
         raise _bad("presets file: schema %d" % SCHEMA)
@@ -220,6 +241,12 @@ def load(path=None):
     return check(doc)
 
 
+def is_global(preset):
+    """MFL056: a RunPod preset on a global volume (a dict of this module), with its list of data centers."""
+    vol = preset.get("volume") if isinstance(preset, dict) else None
+    return isinstance(vol, dict) and preset.get("provider") in GLOBAL_PROVIDERS and vol.get("type") == "global"
+
+
 def traits(preset):
     """What the provider of `preset` implies: {"costs", "arms", "leaves_machine"} (`TRAITS`)."""
     return dict(TRAITS[preset["provider"]])
@@ -236,20 +263,23 @@ def leaves_machine(preset):
 
 
 def refusal(preset):
-    """The code that keeps `preset` from being enabled, or None for a `supported` preset on a network volume (or a
-    `supported` preset of a GPU of the user, which has no volume)."""
+    """The code that keeps `preset` from being enabled, or None for a `supported` or an `experimental` preset (MFL056,
+    D5): `gpu_preset_superseded`; `gpu_preset_unverified` for a `designed` preset, never run live; then
+    `gpu_volume_unsupported` for a global volume of a provider that has none."""
     if preset["status"] == "superseded":
         return GPU_PRESET_SUPERSEDED
-    if preset["volume"] is not None and preset["volume"]["type"] != "network":
+    if preset["status"] == "designed":
+        return GPU_PRESET_UNVERIFIED
+    if preset["volume"] is not None and preset["volume"]["type"] != "network" and not is_global(preset):
         return GPU_VOLUME_UNSUPPORTED
-    if preset["status"] != "supported":
+    if preset["status"] not in ("supported", "experimental"):
         return GPU_PRESET_NOT_ENABLED
     return None
 
 
 def enable(names, presets=None):
-    """The presets `names` (a list) checked for an instance: each known, `supported`, on a network volume, and named
-    once; GpuError with the code of the first refusal."""
+    """The presets `names` (a list) checked for an instance: each known, `supported` or `experimental` (`refusal`), and
+    named once; GpuError with the code of the first refusal."""
     presets = load() if presets is None else presets
     if len(set(names)) != len(names):
         raise GpuError(GPU_PRESET_INVALID, "a preset enabled twice")

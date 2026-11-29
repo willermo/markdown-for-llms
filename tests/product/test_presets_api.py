@@ -62,6 +62,9 @@ class ListTests(Base):
             'modal-base': (True, False, 'server_cap'),
             'runpod-serverless-volume-dc': (False, False, 'gpu_preset_not_enabled'),
             'runpod-serverless-volume-eu-se-1': (False, False, 'gpu_preset_superseded'),
+            # MFL056: the restricted preset on a global volume experimental (not enabled here), the wide one designed
+            'runpod-serverless-global': (False, False, 'gpu_preset_not_enabled'),
+            'runpod-serverless-global-wide': (False, False, 'gpu_preset_unverified'),
             'gpu-local': (False, False, 'gpu_preset_not_enabled'), 'gpu-remote': (False, False, 'gpu_preset_not_enabled')})
         self.assertEqual(gpus['modal-base']['measures'][0]['value'], '164-172 s')
         self.assertNotIn(self.temp.name, json.dumps(body))
@@ -232,7 +235,7 @@ class TheWheelTests(unittest.TestCase):
         self.assertIn('site-packages', Path(conv_path).parts)
         self.assertIn('site-packages', Path(gpu_path).parts)
         self.assertEqual(conv, sorted(builtin_presets()))
-        self.assertEqual(len(gpu), 5)                  # MFL051 B: gpu-local and gpu-remote
+        self.assertEqual(len(gpu), 7)                  # MFL051 B: gpu-local and gpu-remote; MFL056: two global
 
 
 if __name__ == '__main__':

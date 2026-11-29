@@ -44,6 +44,38 @@ class MakefileTests(unittest.TestCase):
         for target in ("up", "down", "restart", "rebuild", "status", "logs", "prepare", "clean", "clean-archive"):
             self.assertIn(target, phony)
 
+    def test_the_targets_of_the_drivers_of_runpod(self):
+        """MFL056 (App. E.2, SOL-R2-C1, CARBON-R3-C3, CNB-3): listed, nothing built; `runpod`, `runpod-session` and
+        `run-tool` check the env file on its current path before `compose_environment` reads it, then that the product
+        runs; `run-tool-tests` reads no env file, uses no compose and needs no launcher: the image `engine`, no network."""
+        phony = re.search(r"^\.PHONY:(.*?)(?<!\\)$", TEXT, re.M | re.S).group(1).replace("\\\n", " ").split()
+        ready = variable("DRIVERS_READY")
+        self.assertLess(ready.index('gpu_env_ready "$(ENV)"'), ready.index('compose_environment "$(ENV)"'))
+        self.assertLess(ready.index('compose_environment "$(ENV)"'), ready.index("gpu_drivers_ready"))
+        for target in ("runpod", "runpod-session", "run-tool", "run-tool-tests"):
+            with self.subTest(target=target):
+                self.assertRegex(TEXT, r"(?m)^%s:.*## \S" % re.escape(target))
+                self.assertIn(target, phony)
+                body = recipe(target)
+                self.assertNotIn("build", body)
+                self.assertNotIn("chmod", body)
+        for target in ("runpod", "runpod-session", "run-tool"):
+            body = recipe(target)
+            self.assertTrue(body.lstrip().startswith("@$(DRIVERS_READY)"), body)
+            # H.8 (j) found false: `docker compose run -T` forwards no signal, so the run goes through `drivers_run`
+            self.assertIn("drivers_run ", body)
+            self.assertNotIn("$(TOOLS) run", body)
+            self.assertIn("drivers", body)
+        self.assertIn('--expect-data "$$(gpu_data_id)"', recipe("runpod"))
+        self.assertIn('env_value "$(ENV)" MDF_GPU_CAP_USD_RUNPOD', recipe("runpod-session"))
+        self.assertIn('run_tool_dirs "$(DIR)" "$(TOOL)"', recipe("run-tool"))
+        tests = recipe("run-tool-tests")
+        for absent in ("$(ENV)", "$(TOOLS)", "$(COMPOSE)", "gpu_drivers_ready", "compose_environment", "/run/mdf/env"):
+            self.assertNotIn(absent, tests)
+        for present in ('run_tool_dirs "$(DIR)" tests', "--network none", "--read-only", "--pids-limit 256",
+                        "--cap-drop ALL", "--memory 1g --memory-swap 1g", "$(IMAGE):engine", ":/run/mdf/tool:ro"):
+            self.assertIn(present, tests)
+
     def test_the_commands_of_the_gpus_of_the_user(self):
         """MFL051 B: listed, checked against the host before anything is pulled or started, and through compose alone;
         the remote server is a project of its own, with its own file."""

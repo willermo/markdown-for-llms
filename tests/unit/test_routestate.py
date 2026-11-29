@@ -26,6 +26,22 @@ def by_id(computed):
     return {item["id"]: item for item in computed["routes"]}
 
 
+class PresetStatusTests(unittest.TestCase):
+    """MFL056 (D5): the status of the GPU preset of a route, from the readiness of the worker; ` (experimental)` in the
+    summary; the command of verify-volume in `missing` without a valid verification of a global volume."""
+
+    def test_the_status_and_the_missing_verification(self):
+        gpu = {"presets": {"runpod-serverless-global": {"available": False, "code": "gpu_volume_unverified",
+                                                         "preset_status": "experimental"}}, "ledgers": {}}
+        computed = routestate.compute({}, "0.50", gpu, {"runpod-serverless-global": "runpod"}, now=1.0)
+        item = by_id(computed)["marker-server:runpod-serverless-global"]
+        self.assertEqual((item["state"], item["preset_status"]), ("not_configured", "experimental"))
+        self.assertEqual(item["missing"][0]["kind"], "command")
+        self.assertIn("verify-volume", item["missing"][0]["where"])
+        self.assertIn("not_configured (experimental)", routestate.summary({"worker": "alive", "routes": [item]}))
+        self.assertIsNone(by_id(computed)["marker"]["preset_status"])
+
+
 class TableTests(unittest.TestCase):
     # code of the check -> the state of the route
     TABLE = {
@@ -36,10 +52,12 @@ class TableTests(unittest.TestCase):
         "session_orphaned": "broken", "gpu_unrecoverable": "broken", "server_mismatch": "broken",
         "endpoint_out_of_pins": "broken", "provider_not_idle": "broken", "gpu_preset_unknown": "broken",
         "gpu_preset_superseded": "broken", "gpu_volume_unsupported": "broken", "a_code_of_tomorrow": "broken",
+        "gpu_preset_unverified": "broken", "worker_outside_data_centers": "broken",          # MFL056
         # something is missing
         "toolchain_missing": "not_configured", "weights_missing": "not_configured", "datalab_key_missing": "not_configured",
         "server_key_missing": "not_configured", "server_not_configured": "not_configured",
         "gpu_preset_not_enabled": "not_configured",
+        "gpu_volume_unverified": "not_configured",                                          # MFL056: verify-volume
         # everything is there and a cap is 0
         "datalab_cap": "disabled", "server_cap": "disabled",
     }
@@ -105,7 +123,7 @@ class ComputeTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in computed["routes"]][:6], [c for c in routes.CONVERTERS if c != routes.MARKER_SERVER])
         for item in computed["routes"]:
             self.assertEqual(set(item), {"id", "converter", "provider", "gpu_preset", "state", "code", "detail", "missing",
-                                         "transit", "spend", "caps", "preset", "ledger", "live"})
+                                         "transit", "spend", "caps", "preset", "ledger", "live", "preset_status"})
         json.dumps(computed, allow_nan=False)                           # it goes in the heartbeat
 
     def test_a_local_route_sends_nothing_and_spends_nothing(self):
@@ -113,7 +131,7 @@ class ComputeTests(unittest.TestCase):
         self.assertEqual(item, {"id": "marker", "converter": "marker", "provider": None, "gpu_preset": None,
                                 "state": "available", "code": None, "detail": None, "missing": [],
                                 "transit": {"required": False, "what": None}, "spend": "none", "caps": None,
-                                "preset": None, "ledger": None, "live": None})
+                                "preset": None, "ledger": None, "live": None, "preset_status": None})
 
     def test_datalab(self):
         item = by_id(self.compute())["datalab"]

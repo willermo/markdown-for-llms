@@ -13,6 +13,9 @@ Each route has one state, in the order in which they prevail:
     disabled         everything is there and a cap is 0
     available
 
+`preset_status` (MFL056, D5) is the status of the GPU preset of a `marker-server` route (`supported`, `experimental`),
+null for the other routes: `mdf routes` and `make status` write ` (experimental)` after the state.
+
 `code` is the closed code of today that explains the state (`engine/codes.py`, `gpu/codes.py`), null when
 available. `transit` is a REQUIREMENT of the route (does a document, or its page images, leave the machine), never
 a confirmation: the confirmation is of each job. A key never appears: only its name.
@@ -42,6 +45,10 @@ MISSING = {
     "server_key_missing": (None, ENV_FILE, "key"),
     "server_not_configured": ("the endpoint of the GPU preset", SERVERS_FILE, "servers.json"),
     "gpu_preset_not_enabled": ("MDF_GPU_PRESETS", ENV_FILE, "setting"),
+    # MFL056: a RunPod preset on a global volume without a valid verification of its volume
+    "gpu_volume_unverified": ("the verification of the global volume",
+                              'make runpod-session ARGS="run --preset NAME --name ENDPOINT --cap-usd 0.30 -- verify-volume"',
+                              "command"),
 }
 # The closed codes that mean "a cap is 0 or used up": the settings that hold the caps.
 DISABLED_BY = {
@@ -78,7 +85,7 @@ def missing_of(code, names=None):
 
 
 def route(ident, converter, check, *, provider=None, gpu_preset=None, transit=None, spend="none", caps=None, preset=None,
-          ledger=None, live=None, detail=None, key_names=None):
+          ledger=None, live=None, detail=None, key_names=None, preset_status=None):
     """One entry of the answer. `detail`: what to do about a broken route (`make restart` after the keys file was
     replaced), a fixed text of the product, never a value."""
     state, code = state_of(check)
@@ -86,7 +93,7 @@ def route(ident, converter, check, *, provider=None, gpu_preset=None, transit=No
             "code": code, "detail": detail if state == BROKEN else None,
             "missing": missing_of(code, key_names) if state == NOT_CONFIGURED else [],
             "transit": dict(transit or NO_TRANSIT), "spend": spend, "caps": caps, "preset": preset, "ledger": ledger,
-            "live": live}
+            "live": live, "preset_status": preset_status}
 
 
 def compute(converters, datalab_cap_usd, gpu=None, providers=None, details=None, key_names=None, now=None,
@@ -126,7 +133,8 @@ def compute(converters, datalab_cap_usd, gpu=None, providers=None, details=None,
             spend="capped" if rented else "none",
             caps=None if book is None or "cap_cents" not in book else {"ledger_cents": book["cap_cents"]},
             preset={k: item.get(k) for k in ("minimum_reserve_cents", "a_cents", "w_s")} if rented else None,
-            ledger=ledger, live=live, detail=details.get(ident), key_names=key_names.get(name)))
+            ledger=ledger, live=live, detail=details.get(ident), key_names=key_names.get(name),
+            preset_status=item.get("preset_status") if isinstance(item.get("preset_status"), str) else None))
     return {"schema": SCHEMA, "computed_at": now, "routes": routes}
 
 
@@ -156,7 +164,8 @@ def summary(body):
     """One line per route for a terminal (`mdf routes`, `make status`): the state, the code, what is missing."""
     lines = ["worker %s%s" % (body.get("worker"), " (stale)" if body.get("stale") else "")]
     for item in body.get("routes") or []:
-        text = "%-34s %-15s" % (item.get("id"), item.get("state"))
+        state = str(item.get("state")) + (" (experimental)" if item.get("preset_status") == "experimental" else "")
+        text = "%-34s %-15s" % (item.get("id"), state)
         if item.get("code"):
             text += " " + item["code"]
         for gap in item.get("missing") or []:

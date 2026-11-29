@@ -74,8 +74,38 @@ def wait_for(predicate, within=20.0, what="a condition"):
     raise AssertionError("not reached within %s s: %s" % (within, what))
 
 
+GLOBAL = "runpod-serverless-global"
+
+
+def global_table():
+    """MFL056: the presets with `runpod-serverless-global` experimental, for the twins of the guarantees (D.2): the
+    status that the commit of data after P2v writes; in the process of the tests only."""
+    from markdown_for_llms.gpu import presets
+    table = presets.check(json.loads(presets.PATH.read_text()))
+    table[GLOBAL] = dict(table[GLOBAL], status="experimental")
+    return table
+
+
+def global_profile(test, ledger_dir):
+    """The profile `runpod-global` of an instance: the presets of `global_table` in place of the versioned file (every
+    caller of `presets.load` in this process), and a valid receipt of the global volume in the ledger directory."""
+    from unittest import mock
+    from markdown_for_llms.gpu import presets, providers
+    table = global_table()
+    patcher = mock.patch.object(presets, "load", lambda path=None: table)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    providers.write_receipt(Path(ledger_dir) / providers.RECEIPTS, table[GLOBAL], {
+        "volume_id": "gv1", "volume_name": table[GLOBAL]["volume"]["name"], "manifest_sha256": providers.weights_sha256(),
+        "caches": list(table[GLOBAL]["levers"]["compile_cache"]), "inventory_sha256": "e" * 64, "worker": "w0",
+        "data_center": "CA-MTL-1",
+        "gpu": ["NVIDIA RTX A5000"], "arm_id": "verify", "verified_at": "2026-11-28T10:00:00Z"})
+
+
 class Instance:
-    """One instance of the product with the two GPU presets enabled."""
+    """One instance of the product with the two GPU presets enabled. MFL056: with `GPU_PROFILE = "runpod-global"` on the
+    class of the test (a twin of D.2) the RunPod preset is `runpod-serverless-global`, the provider and its ledger stay
+    `runpod`."""
 
     def __init__(self, test, provider="runpod", session_cap="0.40", provider_caps=("3", "2"), servers_doc=None,
                  state=None, env=True, max_pages=50):
@@ -83,10 +113,17 @@ class Instance:
         self.root = Path(tempfile.mkdtemp(prefix="mdf-gpu-"))
         test.addCleanup(shutil.rmtree, self.root, True)
         self.provider = provider
+        self.profile = getattr(test, "GPU_PROFILE", "runpod") if provider == "runpod" else provider
+        rp_preset = GLOBAL if self.profile == "runpod-global" else JOBS["runpod"]["gpu_preset"]
+        self.preset_name = rp_preset if provider == "runpod" else JOBS[provider]["gpu_preset"]
+        self.jobs = dict(JOBS, runpod=dict(JOBS["runpod"], gpu_preset=rp_preset))
         self.ledger_dir = self.root / "ledger"
         self.servers = self.root / "servers.json"
+        if self.profile == "runpod-global":
+            global_profile(test, self.ledger_dir)
+            state = dict({"profile": "global"}, **(state or {}))
         self.servers.write_text(json.dumps(servers_doc or {"default": "rp", "servers": {
-            "rp": {"kind": "runpod", "preset": "runpod-serverless-volume-dc", "resource": "mdf-surya", "url": RUNPOD_URL},
+            "rp": {"kind": "runpod", "preset": rp_preset, "resource": "mdf-surya", "url": RUNPOD_URL},
             "md": {"kind": "modal", "preset": "modal-base", "resource": "mdf-surya", "url": MODAL_URL}}}))
         self.env = self.root / ".env"
         if env:
@@ -96,7 +133,7 @@ class Instance:
         self.state = self.root / "provider.json"
         self.state.write_text(json.dumps(dict({"provider": provider, "leak": KEY}, **(state or {}))))
         self.settings = Settings(data_root=str(self.root / "data"), model_root=str(self.root / "models"),
-                                 gpu_presets="modal-base,runpod-serverless-volume-dc", servers=str(self.servers),
+                                 gpu_presets="modal-base," + rp_preset, servers=str(self.servers),
                                  gpu_ledger_dir=str(self.ledger_dir), gpu_cap_usd_modal=provider_caps[0],
                                  gpu_cap_usd_runpod=provider_caps[1], gpu_session_cap_usd=session_cap,
                                  max_pages=max_pages)
@@ -122,7 +159,7 @@ class Instance:
         w.storage.close()
 
     def submit(self, options=None, name="a.pdf"):
-        return self.service.submit(io.BytesIO(PDF), name, dict(options or JOBS[self.provider]))
+        return self.service.submit(io.BytesIO(PDF), name, dict(options or self.jobs[self.provider]))
 
     def provider_state(self):
         return json.loads(self.state.read_text())
@@ -154,7 +191,7 @@ class Instance:
         now = time.time()
         with self.service.storage.connect() as conn:
             conn.execute("INSERT INTO gpu_requests (id, owner, gpu_preset, kind, state, created, updated) VALUES "
-                         "(?,?,?,?,'pending',?,?)", (uuid.uuid4().hex, "local", preset or JOBS[self.provider]["gpu_preset"],
+                         "(?,?,?,?,'pending',?,?)", (uuid.uuid4().hex, "local", preset or self.jobs[self.provider]["gpu_preset"],
                                                      kind, now, now))
 
     def settle(self, w, within=30.0):

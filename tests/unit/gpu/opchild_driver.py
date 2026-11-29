@@ -62,7 +62,7 @@ class FileFake:
     def endpoint(self, name=None, refresh=False):
         return self._load().get("endpoint") or {}
 
-    def pin_facts(self):
+    def pin_facts(self, preset=None):
         return [], [], []
 
     def state(self):

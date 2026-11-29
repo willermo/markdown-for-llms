@@ -110,6 +110,27 @@ class PackageImportTests(unittest.TestCase):
                 with self.subTest(module=str(path.relative_to(ROOT)), imports=module):
                     self.assertFalse({module, "markdown_for_llms.gpu." + module, "gpu." + module} & names)
 
+    def test_the_boot_module_imports_the_standard_library_only(self):
+        """MFL056 (D.2 of the plan): `volume_boot.py` runs in the container of the worker with the watchdog, which has
+        the standard library only (the vLLM image); `driver_entry.py`, the entry of the targets of make, is in the
+        package."""
+        stdlib = set(sys.stdlib_module_names)
+        tree = ast.parse((GPU / "volume_boot.py").read_text(encoding="utf-8"))
+        names = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names.update(a.name.split(".")[0] for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0, "no relative import in the boot module")
+                names.add((node.module or "").split(".")[0])
+        self.assertTrue(names)
+        self.assertLessEqual(names, stdlib, names - stdlib)
+        code = ("import sys, json; sys.path.insert(0, sys.argv[1]); import importlib.util as u; "
+                "s = u.spec_from_file_location('b', sys.argv[1] + '/markdown_for_llms/gpu/volume_boot.py'); "
+                "m = u.module_from_spec(s); s.loader.exec_module(m); "
+                "print(json.dumps(sorted(x for x in sys.modules if x.startswith('markdown_for_llms'))))")
+        self.assertEqual(run(code), [])
+
     def test_the_api_process_imports_only_the_tables_of_the_package(self):
         code = ("import sys; sys.path.insert(0, sys.argv[1]); import json, markdown_for_llms.api; "
                 "print(json.dumps(sorted(m for m in sys.modules if m.startswith('markdown_for_llms.gpu'))))")

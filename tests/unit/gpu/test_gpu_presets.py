@@ -1,6 +1,8 @@
 """The GPU presets (MFL023 A3): the versioned file and its closed schema, the values equal to the constants of the
 session code, the presets an instance may enable, and the file in the wheel. MFL051 B: the presets of a GPU of the
-user (`gpu-local`, `gpu-remote`), without rate, volume, data center or lever, and the pure table of the traits."""
+user (`gpu-local`, `gpu-remote`), without rate, volume, data center or lever, and the pure table of the traits.
+MFL056: the schema 2 (`data_centers`, `refused_worker`), the two RunPod presets on a global volume born `designed`, the
+status `designed` never enabled, `experimental` enabled."""
 import ast
 import copy
 import json
@@ -50,11 +52,13 @@ class Base(unittest.TestCase):
 class TheFileTests(Base):
     def test_the_presets_of_mfl023(self):
         found = presets.load()
-        self.assertEqual(sorted(found), ["gpu-local", "gpu-remote", "modal-base", "runpod-serverless-volume-dc",
+        self.assertEqual(sorted(found), ["gpu-local", "gpu-remote", "modal-base", "runpod-serverless-global",
+                                         "runpod-serverless-global-wide", "runpod-serverless-volume-dc",
                                          "runpod-serverless-volume-eu-se-1"])
         self.assertEqual({n: p["status"] for n, p in found.items()}, {
             "modal-base": "supported", "runpod-serverless-volume-dc": "supported",
-            "runpod-serverless-volume-eu-se-1": "superseded", "gpu-local": "supported", "gpu-remote": "supported"})
+            "runpod-serverless-volume-eu-se-1": "superseded", "gpu-local": "supported", "gpu-remote": "supported",
+            "runpod-serverless-global": "experimental", "runpod-serverless-global-wide": "designed"})
         old = found["runpod-serverless-volume-eu-se-1"]
         self.assertEqual(old["superseded_by"], "runpod-serverless-volume-dc")
         self.assertEqual((old["data_center"], old["volume"]["class"]), ("EU-SE-1", "STANDARD"))
@@ -78,8 +82,13 @@ class TheFileTests(Base):
                     # MFL051 B: the same image and model as the rented GPUs, nothing rented
                     self.assertEqual((p["volume"], p["rate"], p["data_center"], p["mode"]), (None, None, None, "server"))
                     continue
-                self.assertEqual(p["volume"]["name"], pv.VOLUME)
                 self.assertEqual(p["rate"]["usd_per_s"], str(pv.RATES[p["provider"]]))
+                if presets.is_global(p):
+                    # MFL056: the global volume of the presets, no class and no size (`GlobalVolume` of the schema)
+                    self.assertEqual((p["volume"]["name"], p["volume"]["size_gb"], p["gpu"]["group"]),
+                                     ("mdf-surya-weights-global", None, pv.POOL))
+                    continue
+                self.assertEqual(p["volume"]["name"], pv.VOLUME)
                 if p["provider"] == "runpod":
                     self.assertEqual((p["gpu"]["group"], p["volume"]["size_gb"]), (pv.POOL, pv.VOLUME_GB))
                 else:
@@ -106,11 +115,15 @@ class TheFileTests(Base):
         self.assertEqual(table["runpod-serverless-volume-dc"]["fields"]["gpu"], "AMPERE_24")
         self.assertEqual({n: e["refusal"] for n, e in table.items()}, {
             "modal-base": None, "runpod-serverless-volume-dc": None, "gpu-local": None, "gpu-remote": None,
-            "runpod-serverless-volume-eu-se-1": codes.GPU_PRESET_SUPERSEDED})
+            "runpod-serverless-volume-eu-se-1": codes.GPU_PRESET_SUPERSEDED,
+            "runpod-serverless-global": None,
+            "runpod-serverless-global-wide": codes.GPU_PRESET_UNVERIFIED})
         self.assertEqual({n: (e["kind"], e["key_env"]) for n, e in table.items()}, {
             "modal-base": ("modal", ["MODAL_PROXY_TOKEN_ID", "MODAL_PROXY_TOKEN_SECRET"]),
             "runpod-serverless-volume-dc": ("runpod", ["RUNPOD_API_KEY"]),
             "runpod-serverless-volume-eu-se-1": ("runpod", ["RUNPOD_API_KEY"]),
+            "runpod-serverless-global": ("runpod", ["RUNPOD_API_KEY"]),
+            "runpod-serverless-global-wide": ("runpod", ["RUNPOD_API_KEY"]),
             "gpu-local": ("gpu", []), "gpu-remote": ("user", ["GPU_SERVER_KEY"])})
 
     def test_the_endpoint_fields_of_a_gpu_of_the_user(self):
@@ -145,9 +158,10 @@ class TheSchemaTests(Base):
                            lambda p: p["model"].pop("vllm"), lambda p: p["rate"].update(currency="USD")):
                 with self.subTest(preset=name, change=change):
                     self.refused(self.changed(name, change))
-        self.refused(dict(self.doc, schema=2))
+        self.refused(dict(self.doc, schema=1))           # MFL056: the schema 2; a file of the schema 1 or 3 is refused
+        self.refused(dict(self.doc, schema=3))
         self.refused(dict(self.doc, extra=1))
-        self.refused({"schema": 1, "presets": {}})
+        self.refused({"schema": 2, "presets": {}})
         for name in ("gpu-local", "gpu-remote"):
             for change in (lambda p: p.update(extra=1), lambda p: p.pop("measures"),
                            lambda p: p["seconds"].pop("idle_s"), lambda p: p["model"].pop("vllm")):
@@ -188,7 +202,7 @@ class TheSchemaTests(Base):
         self.refused(self.changed(old, lambda p: p.update(superseded_by=None)))
         self.refused(self.changed(old, lambda p: p.update(superseded_by="nope")))
         self.refused(self.changed(old, lambda p: p.update(reason=None)))
-        self.assertEqual(len(presets.check(self.changed(rp, lambda p: p["levers"].update(arm_ahead_s=None)))), 5)
+        self.assertEqual(len(presets.check(self.changed(rp, lambda p: p["levers"].update(arm_ahead_s=None)))), 7)
 
     def test_no_experimental_lever_in_a_preset(self):
         for lever in ("snapshot", "flashboot", "skip_mm_profiling"):
@@ -210,10 +224,15 @@ class TheSchemaTests(Base):
             with self.subTest(change=change):
                 self.refused(self.changed(rp, change))
 
-    def test_a_global_volume_is_recognized(self):
-        doc = self.changed("runpod-serverless-volume-dc", lambda p: p["volume"].update(type="global"))
-        found = presets.check(doc)
-        self.assertEqual(presets.refusal(found["runpod-serverless-volume-dc"]), codes.GPU_VOLUME_UNSUPPORTED)
+    def test_a_global_volume_is_valid_on_runpod_and_refused_on_modal(self):
+        """MFL056 (rewritten by decision, D.3 of the plan): RunPod on a global volume is a valid preset; Modal on a global
+        volume stays recognized and refused (`gpu_volume_unsupported`)."""
+        found = presets.load()
+        self.assertTrue(presets.is_global(found["runpod-serverless-global"]))
+        self.assertIsNone(presets.refusal(dict(found["runpod-serverless-global"], status="experimental")))
+        doc = self.changed("modal-base", lambda p: p["volume"].update(type="global"))
+        self.assertEqual(presets.refusal(presets.check(doc)["modal-base"]), codes.GPU_VOLUME_UNSUPPORTED)
+        self.assertFalse(presets.is_global(presets.check(doc)["modal-base"]))
 
     def test_the_file_unreadable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -227,31 +246,113 @@ class TheSchemaTests(Base):
 
 
 class EnableTests(Base):
-    def test_only_supported_presets_on_a_network_volume(self):
+    def test_supported_and_experimental_presets_are_enabled(self):
+        """MFL056 (rewritten by decision, D.3 of the plan, D5): `supported` and `experimental` presets are enabled,
+        `designed` (`gpu_preset_unverified`) and `superseded` are not."""
         found = presets.load()
         self.assertEqual(presets.enable(["modal-base", "runpod-serverless-volume-dc"], found),
                          ["modal-base", "runpod-serverless-volume-dc"])
         self.assertEqual(presets.enable(["gpu-local", "gpu-remote"], found), ["gpu-local", "gpu-remote"])
         self.assertEqual(presets.enable([], found), [])
-        experimental = presets.check(self.changed("modal-base", lambda p: p.update(status="experimental")))
-        glob = presets.check(self.changed("runpod-serverless-volume-dc", lambda p: p["volume"].update(type="global")))
+        experimental = presets.check(self.changed("runpod-serverless-global", lambda p: p.update(status="experimental")))
+        self.assertEqual(presets.enable(["runpod-serverless-global"], experimental), ["runpod-serverless-global"])
+        glob = presets.check(self.changed("modal-base", lambda p: p["volume"].update(type="global")))
         for names, table, code in (
                 (["runpod-serverless-volume-eu-se-1"], found, codes.GPU_PRESET_SUPERSEDED),
                 (["nope"], found, codes.GPU_PRESET_UNKNOWN),
                 (["modal-base", "modal-base"], found, codes.GPU_PRESET_INVALID),
-                (["modal-base"], experimental, codes.GPU_PRESET_NOT_ENABLED),
-                (["runpod-serverless-volume-dc"], glob, codes.GPU_VOLUME_UNSUPPORTED)):
+                (["runpod-serverless-global-wide"], found, codes.GPU_PRESET_UNVERIFIED),
+                (["runpod-serverless-global-wide"], experimental, codes.GPU_PRESET_UNVERIFIED),
+                (["modal-base"], glob, codes.GPU_VOLUME_UNSUPPORTED)):
             with self.subTest(names=names, code=code):
                 with self.assertRaises(codes.GpuError) as ctx:
                     presets.enable(names, table)
                 self.assertEqual(ctx.exception.code, code)
 
     def test_the_codes_are_closed(self):
-        self.assertEqual(len(set(codes.CODES)), 10)
+        self.assertEqual(len(set(codes.CODES)), 13)                 # MFL056: three more
         with self.assertRaises(ValueError):
             codes.GpuError("something_else")
         from markdown_for_llms.engine.codes import Code
         self.assertFalse((set(codes.CODES) - {codes.PROVIDER_NOT_IDLE}) & {c.value for c in Code})
+
+
+class GlobalPresetTests(Base):
+    """MFL056 (D.1 of the plan, row Preset): the two presets on a global volume and their closed fields."""
+
+    SAME = ("provider", "mode", "image", "model", "server", "parallel", "rate", "seconds")
+
+    def test_the_three_runpod_presets_differ_only_by_volume_and_placement(self):
+        """D4: the same provider, GPU group, image, model, rate, seconds and arm ahead; they differ only by the volume,
+        the data center(s), the refused branch, the status, the cache, the measures and the GPU observed."""
+        found = presets.load()
+        today = found["runpod-serverless-volume-dc"]
+        for name in ("runpod-serverless-global", "runpod-serverless-global-wide"):
+            with self.subTest(preset=name):
+                p = found[name]
+                for key in self.SAME:
+                    self.assertEqual(p[key], today[key], key)
+                self.assertEqual((p["gpu"]["group"], p["gpu"]["memory_gb"]), (today["gpu"]["group"], 24))
+                self.assertEqual(p["levers"]["arm_ahead_s"], today["levers"]["arm_ahead_s"])
+                self.assertEqual((p["data_center"], p["volume"]), (None, {"type": "global", "class": None,
+                                                                          "name": "mdf-surya-weights-global",
+                                                                          "size_gb": None}))
+                self.assertEqual(p["refused_worker"], "exit")
+        # MFL056 M6: the commit of data after P2v (P2g accepted on the billed spend, E-4): experimental, the GPU seen,
+        # the compile cache of P2b verified by P2v, no measure yet; the wide one stays designed until run 5
+        state = {n: (found[n]["status"], found[n]["levers"]["compile_cache"], found[n]["measures"],
+                     found[n]["gpu"]["observed"]) for n in ("runpod-serverless-global", "runpod-serverless-global-wide")}
+        self.assertEqual(state, {
+            "runpod-serverless-global": ("experimental",
+                                         ["4a4e4b489b7c16c148646da1c80506c926b17326723def433a050bcbbafa8911"], [],
+                                         ["NVIDIA RTX A5000"]),
+            "runpod-serverless-global-wide": ("designed", [], [], [])})
+        self.assertEqual(found["runpod-serverless-global"]["data_centers"], ["CA-MTL-1", "EU-SE-1", "US-CA-2", "US-IL-1"])
+        self.assertLess(set(found["runpod-serverless-global"]["data_centers"]),
+                        set(found["runpod-serverless-global-wide"]["data_centers"]))
+        for name, p in found.items():
+            if not presets.is_global(p):
+                self.assertEqual((p["data_centers"], p["refused_worker"]), (None, None), name)
+
+    def test_the_rules_of_data_centers_and_refused_worker(self):
+        g = "runpod-serverless-global"
+        for change in (lambda p: p.update(data_centers=None), lambda p: p.update(data_centers=[]),
+                       lambda p: p.update(data_centers=["CA-MTL-1", "CA-MTL-1"]),
+                       lambda p: p.update(data_centers="CA-MTL-1"), lambda p: p.update(data_centers=["ca mtl"]),
+                       lambda p: p.update(data_centers=[1]), lambda p: p.update(refused_worker=None),
+                       lambda p: p.update(refused_worker="restart"), lambda p: p.update(data_center="CA-MTL-1"),
+                       lambda p: p["volume"].update({"class": "STANDARD"}), lambda p: p["volume"].update(size_gb=10)):
+            with self.subTest(change=change):
+                self.refused(self.changed(g, change))
+        self.assertEqual(presets.check(self.changed(g, lambda p: p.update(refused_worker="stay")))[g]["refused_worker"],
+                         "stay")
+        for name in ("runpod-serverless-volume-dc", "modal-base", "gpu-local"):
+            for change in (lambda p: p.update(data_centers=["CA-MTL-1"]), lambda p: p.update(refused_worker="exit")):
+                with self.subTest(preset=name, change=change):
+                    self.refused(self.changed(name, change))
+
+    def test_a_designed_preset_is_listed_and_never_enabled(self):
+        found = presets.load()
+        for name in ("runpod-serverless-global-wide",):
+            self.assertEqual(presets.refusal(found[name]), codes.GPU_PRESET_UNVERIFIED)
+            with self.assertRaises(codes.GpuError) as ctx:
+                presets.enable([name], found)
+            self.assertEqual(ctx.exception.code, codes.GPU_PRESET_UNVERIFIED)
+        # MFL056 M6: the restricted one is experimental in the file, so it is enabled as it is
+        self.assertIsNone(presets.refusal(found["runpod-serverless-global"]))
+        self.assertEqual(presets.enable(["runpod-serverless-global"], found), ["runpod-serverless-global"])
+        # an experimental preset is enabled; the compile caches of the levers adopted stay those of the supported ones
+        doc = self.changed("runpod-serverless-global", lambda p: p.update(status="experimental"))
+        doc["presets"]["runpod-serverless-global"]["levers"]["compile_cache"] = ["a" * 64]
+        table = presets.check(doc)
+        self.assertEqual(presets.enable(["runpod-serverless-global"], table), ["runpod-serverless-global"])
+        self.assertNotIn("a" * 64, presets.compile_caches(table))
+
+    def test_the_codes_of_mfl056(self):
+        self.assertEqual((codes.GPU_PRESET_UNVERIFIED, codes.GPU_VOLUME_UNVERIFIED, codes.WORKER_OUTSIDE_DATA_CENTERS),
+                         ("gpu_preset_unverified", "gpu_volume_unverified", "worker_outside_data_centers"))
+        self.assertEqual(presets.STATUSES, ("supported", "experimental", "designed", "superseded"))
+        self.assertEqual((presets.SCHEMA, self.doc["schema"]), (2, 2))
 
 
 class TheWheelTests(unittest.TestCase):

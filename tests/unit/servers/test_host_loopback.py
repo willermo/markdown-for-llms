@@ -85,12 +85,22 @@ class ExampleTests(unittest.TestCase):
         table = presets.endpoint_table()
         for name, entry in doc["servers"].items():
             with self.subTest(endpoint=name):
+                self.assertEqual(set(entry), {"kind", "preset", "resource", "url", "key_env"})      # names of keys only
+                refusal = table[entry["preset"]]["refusal"]
+                if refusal is not None:
+                    # MFL056: the entry of a designed preset is refused with the code of the preset until a run
+                    # verifies it (the commit of data after P2v makes it experimental)
+                    with self.assertRaises(servers.EngineError) as ctx:
+                        servers.load(example, name, presets=table, host_loopback=False)
+                    self.assertIn(refusal, str(ctx.exception))
+                    self.assertEqual(refusal, "gpu_preset_unverified")
+                    continue
                 ep = servers.load(example, name, presets=table, host_loopback=False)
                 self.assertEqual(ep.provider, entry["kind"])
-                self.assertEqual(set(entry), {"kind", "preset", "resource", "url", "key_env"})      # names of keys only
                 for key in ep.key_env:
                     self.assertRegex(key, r"_(KEY|SECRET|TOKEN|TOKEN_ID|BEARER)$")
-        self.assertEqual(sorted(e["preset"] for e in doc["servers"].values()), ["modal-base", "runpod-serverless-volume-dc"])
+        self.assertEqual(sorted(e["preset"] for e in doc["servers"].values()),
+                         ["modal-base", "runpod-serverless-global", "runpod-serverless-volume-dc"])
 
 
 if __name__ == "__main__":

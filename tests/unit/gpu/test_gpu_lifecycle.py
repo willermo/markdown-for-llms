@@ -74,7 +74,7 @@ class TestOpening(Base):
         self.assertEqual(inst.provider_state()["levers"], arm["levers"])            # the levers of the preset only
         gpu = gpu_of(run)
         self.assertEqual((gpu["preset"], gpu["provider"], gpu["arm_id"], gpu["a_cents"], gpu["completed"]),
-                         ("runpod-serverless-volume-dc", "runpod", arm["arm_id"], "40.00", True))
+                         (inst.preset_name, "runpod", arm["arm_id"], "40.00", True))
         self.assertEqual(inst.sessions()[0]["state"], "linger")
         self.close_idle(inst, w)
         self.assertEqual(inst.calls(), ["state", "arm", "disarm", "zero"])
@@ -155,7 +155,7 @@ class TestOpening(Base):
         for live, code in ((False, "session_orphaned"), (True, "provider_not_idle")):
             with self.subTest(live=live):
                 inst = Instance(self)
-                inst.ledger_dir.mkdir()
+                inst.ledger_dir.mkdir(exist_ok=True)
                 ledger = spend.Ledger.file(inst.ledger_dir / spend.LEDGER)
                 with ledger.locked() as locked:
                     row = serverspend.arm(locked, ledger.path, "runpod", "mdf-surya", "https://ep1.api.runpod.ai", "10",
@@ -236,13 +236,13 @@ class TestArmAhead(Base):
         inst.request("arm", "modal-base")                         # Modal: arming ahead gives nothing (S2)
         w.gpu.poll()
         with inst.service.storage.connect() as conn:
-            conn.execute("INSERT INTO gpu_requests VALUES ('old','local','runpod-serverless-volume-dc','arm','pending',"
-                         "NULL,?,?)", (time.time() - 700, time.time() - 700))
+            conn.execute("INSERT INTO gpu_requests VALUES ('old','local',?,'arm','pending',"
+                         "NULL,?,?)", (inst.jobs["runpod"]["gpu_preset"], time.time() - 700, time.time() - 700))
         w.gpu.poll()
         with inst.service.storage.connect() as conn:
             got = sorted(tuple(r) for r in conn.execute("SELECT gpu_preset, state, code FROM gpu_requests"))
         self.assertEqual(got, [("modal-base", "refused", "route_option_unsupported"),
-                               ("runpod-serverless-volume-dc", "refused", "stale")])
+                               (inst.jobs["runpod"]["gpu_preset"], "refused", "stale")])
         self.assertEqual((inst.calls(), inst.sessions()), ([], []))
 
 
@@ -290,7 +290,7 @@ class TestTheServicesOfTheApi(Base):
         queued = inst.submit()["id"]
 
         def during(observer):
-            inst.service.gpu_disarm("runpod-serverless-volume-dc")
+            inst.service.gpu_disarm(inst.preset_name)
         run = process(inst, w, gpu_convert(inst.clocks, during=during))
         self.assertEqual((run["id"], run["state"]), (job["id"], "cancelled"))
         self.assertEqual(inst.run(queued)["state"], "cancelled")
@@ -303,11 +303,11 @@ class TestTheServicesOfTheApi(Base):
     def test_arm_ahead_from_the_api_and_the_readiness(self):
         inst = Instance(self)
         w = inst.worker()
-        inst.service.gpu_arm("runpod-serverless-volume-dc", True)
+        inst.service.gpu_arm(inst.preset_name, True)
         w.gpu.poll()
         self.assertEqual(inst.sessions()[0]["state"], "linger")
         w.ready()
-        preset = w.readiness["gpu"]["presets"]["runpod-serverless-volume-dc"]
+        preset = w.readiness["gpu"]["presets"][inst.preset_name]
         # the jobs of the preset run on the session already open
         self.assertEqual((preset["available"], preset["minimum_reserve_cents"]), (True, "28.76"))
         modal = w.readiness["gpu"]["presets"]["modal-base"]
