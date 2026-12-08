@@ -1,13 +1,6 @@
 {
-  "default": "runpod",
+  "default": "runpod-global",
   "servers": {
-    "runpod": {
-      "kind": "runpod",
-      "preset": "runpod-serverless-volume-dc",
-      "resource": "mdf-surya",
-      "url": "https://YOUR_ENDPOINT_ID.api.runpod.ai",
-      "key_env": ["RUNPOD_API_KEY"]
-    },
     "runpod-global": {
       "kind": "runpod",
       "preset": "runpod-serverless-global",

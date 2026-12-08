@@ -42,7 +42,7 @@ class TestTheHeartbeatAtTheExit(unittest.TestCase):
         with mock.patch.object(w, "claim", side_effect=claim):
             run_once(w)
         self.assertIsNotNone(seen[0])
-        self.assertIn("runpod-serverless-volume-dc", seen[0]["presets"])
+        self.assertIn("runpod-serverless-global", seen[0]["presets"])
         self.assertIsNone(inst.service.worker_gpu())
         client = TestClient(create_app(inst.settings), base_url="http://127.0.0.1:%d" % inst.settings.port)
         ready = client.get("/api/v1/readiness").json()

@@ -34,7 +34,7 @@ from engine_fake import launcher_fake
 
 SECRET = "dl-synthetic-0123456789"
 LOCAL = {name: {"available": True, "code": None} for name in ("text", "pandoc", "libreoffice", "djvutxt")}
-GPU_PRESET = "runpod-serverless-volume-dc"
+GPU_PRESET = "runpod-serverless-global"
 
 
 class Base(unittest.TestCase):

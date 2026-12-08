@@ -249,9 +249,13 @@ def gpu_notice(name, preset):
                 "Nothing is rented and nothing is charged. Send only documents you may send to that machine.")
     group = preset["gpu"]["group"]
     where = preset["data_center"] or "a region chosen by Modal"
-    if preset.get("data_centers"):                       # MFL056: a RunPod preset on a global volume, experimental
-        where = ("one of the data centers %s, Secure Cloud by the catalogue of RunPod, read at every arm; an %s preset, "
-                 "not measured yet" % (", ".join(preset["data_centers"]), preset["status"]))
+    if preset.get("data_centers"):                       # MFL056: a RunPod preset on a global volume
+        where = ("one of the data centers %s, Secure Cloud by the catalogue of RunPod, read at every arm"
+                 % ", ".join(preset["data_centers"]))
+    if preset["status"] == "experimental":               # MFL058 (App. F.2): its measures, before the transit
+        where += "; an experimental preset: read its measures before sending"
+    elif preset["status"] == "designed":
+        where += "; a designed preset, never run live"
     return ("With this preset the page images leave this computer: they are sent to a GPU rented by the second on %s "
             "(%s, %s) through the relay of the worker, which keeps the key; nothing is stored there after the session. "
             "Send only documents you may share with %s." % (PROVIDER_NAMES[preset["provider"]], where,

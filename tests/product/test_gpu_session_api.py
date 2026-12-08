@@ -23,9 +23,9 @@ from markdown_for_llms.cli import main
 from markdown_for_llms.settings import ConfigurationError, Settings
 
 PDF = b'%PDF-1.4\nsynthetic contract input; not a valid conversion fixture\n'
-ENABLED = {"gpu_presets": "modal-base,runpod-serverless-volume-dc", "gpu_cap_usd_modal": "3", "gpu_cap_usd_runpod": "2",
+ENABLED = {"gpu_presets": "modal-base,runpod-serverless-global", "gpu_cap_usd_modal": "3", "gpu_cap_usd_runpod": "2",
            "gpu_session_cap_usd": "0.40"}
-GPU = "route=marker-server&server_mode=balanced&gpu_preset=runpod-serverless-volume-dc&transit_confirmed=true"
+GPU = "route=marker-server&server_mode=balanced&gpu_preset=runpod-serverless-global&transit_confirmed=true"
 
 
 class Base(unittest.TestCase):
@@ -62,7 +62,7 @@ class Base(unittest.TestCase):
         self.db("INSERT INTO gpu_sessions (arm_id, owner, gpu_preset, provider, resource, url, ledger_path, env_file, "
                 "key_env, origin, a_cents, w_s, t_arm, until, state, reason, t_zero, limit_at, drift_s, created, updated) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                arm_id, "local", "runpod-serverless-volume-dc", "runpod", "mdf-surya", "https://ep1.api.runpod.ai",
+                arm_id, "local", "runpod-serverless-global", "runpod", "mdf-surya", "https://ep1.api.runpod.ai",
                 str(self.ledger / "spend.jsonl"), str(self.ledger.parent / ".env"), '["RUNPOD_API_KEY"]', "job", "40.00", 1703,
                 values["t_arm"], values["until"], state, reason, values["t_zero"], values["limit_at"], values["drift_s"],
                 time.time(), time.time())
@@ -117,22 +117,22 @@ class SessionTests(Base):
 
 class RequestTests(Base):
     def test_arm_ahead(self):
-        refused = self.post("/api/v1/gpu/arm", {"gpu_preset": "runpod-serverless-volume-dc", "transit_confirmed": False})
+        refused = self.post("/api/v1/gpu/arm", {"gpu_preset": "runpod-serverless-global", "transit_confirmed": False})
         self.assertEqual((refused.status_code, refused.json()["code"]), (409, "transit_not_confirmed"))
         for preset, code in (("modal-base", "route_option_unsupported"), ("nope", "gpu_preset_unknown"),
                              ("runpod-serverless-volume-eu-se-1", "gpu_preset_superseded")):
             with self.subTest(preset=preset):
                 answer = self.post("/api/v1/gpu/arm", {"gpu_preset": preset, "transit_confirmed": True})
                 self.assertEqual((answer.status_code, answer.json()["code"]), (409, code))
-        made = self.post("/api/v1/gpu/arm", {"gpu_preset": "runpod-serverless-volume-dc", "transit_confirmed": True})
+        made = self.post("/api/v1/gpu/arm", {"gpu_preset": "runpod-serverless-global", "transit_confirmed": True})
         self.assertEqual(made.status_code, 202, made.text)
         self.assertEqual(self.db("SELECT gpu_preset, kind, state FROM gpu_requests"),
-                         [("runpod-serverless-volume-dc", "arm", "pending")])
-        no_csrf = self.client.post("/api/v1/gpu/arm", content=json.dumps({"gpu_preset": "runpod-serverless-volume-dc",
+                         [("runpod-serverless-global", "arm", "pending")])
+        no_csrf = self.client.post("/api/v1/gpu/arm", content=json.dumps({"gpu_preset": "runpod-serverless-global",
                                                                          "transit_confirmed": True}),
                                    headers={"origin": self.headers["origin"]})
         self.assertEqual(no_csrf.status_code, 403)
-        bad = self.post("/api/v1/gpu/arm", {"gpu_preset": "runpod-serverless-volume-dc"})
+        bad = self.post("/api/v1/gpu/arm", {"gpu_preset": "runpod-serverless-global"})
         self.assertEqual((bad.status_code, bad.json()["code"]), (409, "invalid_setting"))
 
     def test_disarm_cancels_the_jobs_of_the_preset(self):
@@ -140,7 +140,7 @@ class RequestTests(Base):
         gpu = [self.client.post("/api/v1/runs?" + GPU, content=PDF, headers=headers).json()["id"] for _ in range(3)]
         local = self.client.post("/api/v1/runs?route=marker", content=PDF, headers=headers).json()["id"]
         self.db("UPDATE runs SET state='running' WHERE id=?", gpu[0])
-        answer = self.post("/api/v1/gpu/disarm", {"gpu_preset": "runpod-serverless-volume-dc"})
+        answer = self.post("/api/v1/gpu/disarm", {"gpu_preset": "runpod-serverless-global"})
         self.assertEqual(answer.status_code, 202, answer.text)
         self.assertEqual(answer.json()["cancelled"], {"running": 1, "queued": 2})
         states = dict(self.db("SELECT id, state FROM runs"))
@@ -151,11 +151,12 @@ class RequestTests(Base):
         self.assertEqual(self.db("SELECT kind, state FROM gpu_requests"), [("disarm", "pending")])
 
     def test_the_estimate(self):
-        self.heartbeat({"presets": {"runpod-serverless-volume-dc": {"available": True, "code": None,
+        self.heartbeat({"presets": {"runpod-serverless-global": {"available": True, "code": None,
                                                                    "minimum_reserve_cents": "28.76", "a_cents": "40.00",
                                                                    "w_s": 1703}}, "ledgers": {}})
-        e = self.client.get("/api/v1/gpu/estimate?preset=runpod-serverless-volume-dc").json()
-        self.assertEqual((e["provider"], e["region"], e["gpu"], e["available"]), ("runpod", "CA-MTL-1", ["AMPERE_24"], True))
+        e = self.client.get("/api/v1/gpu/estimate?preset=runpod-serverless-global").json()
+        self.assertEqual((e["provider"], e["region"], e["gpu"], e["available"]),          # MFL058 (D3): its data centers
+                         ("runpod", ["CA-MTL-1", "EU-SE-1", "US-CA-2", "US-IL-1"], ["AMPERE_24"], True))
         self.assertEqual((e["minimum_reserve_cents"], e["a_cents"], e["w_s"]), ("28.76", "40.00", 1703))
         self.assertEqual((e["provisional"], e["quality"], e["arm_ahead"]), (True, "unverified", True))
         self.assertEqual((e["start_cents"], e["page_cents"]), ("10.04", "0.63"))         # 480 s and 30 s at its rate
@@ -169,7 +170,7 @@ class RequestTests(Base):
         never an error of the server; nothing is written."""
         for path, extra in (("/api/v1/gpu/arm", {"transit_confirmed": True}), ("/api/v1/gpu/arm", {"transit_confirmed": False}),
                             ("/api/v1/gpu/disarm", {})):
-            for value in ([], {}, ["runpod-serverless-volume-dc"], {"name": "runpod-serverless-volume-dc"}):
+            for value in ([], {}, ["runpod-serverless-global"], {"name": "runpod-serverless-global"}):
                 with self.subTest(path=path, value=value, extra=extra):
                     answer = self.post(path, dict(extra, gpu_preset=value))
                     self.assertEqual((answer.status_code, answer.json()["code"]), (409, "invalid_setting"))
@@ -197,13 +198,13 @@ class WebUiTests(Base):
             self.assertIn(text, script)
 
     def test_the_presets_follow_the_worker(self):
-        self.heartbeat({"presets": {"runpod-serverless-volume-dc": {"available": False, "code": "session_orphaned"},
+        self.heartbeat({"presets": {"runpod-serverless-global": {"available": False, "code": "session_orphaned"},
                                     "modal-base": {"available": True, "code": None}}, "ledgers": {}})
         body = self.client.get("/api/v1/presets").json()
         presets = {p["name"]: (p["available"], p["code"]) for p in body["presets"]}
         self.assertEqual((presets["batch"], presets["quality-now"]), ((False, "session_orphaned"), (True, None)))
         gpus = {g["name"]: (g["available"], g["code"]) for g in body["gpu_presets"]}
-        self.assertEqual(gpus["runpod-serverless-volume-dc"], (False, "session_orphaned"))
+        self.assertEqual(gpus["runpod-serverless-global"], (False, "session_orphaned"))
         headers = dict(self.headers, **{"x-filename": "a.pdf"})
         made = self.client.post("/api/v1/runs?" + GPU, content=PDF, headers=headers)
         self.assertEqual(made.status_code, 202)        # the validation of a job stays that of the instance (parity)
@@ -224,7 +225,7 @@ class WebUiTests(Base):
         headers = dict(self.headers, **{"x-filename": "a.pdf"})
         run = self.client.post("/api/v1/runs?" + GPU, content=PDF, headers=headers).json()
         self.assertIsNone(run["gpu"])
-        self.db("UPDATE runs SET gpu=? WHERE id=?", json.dumps({"preset": "runpod-serverless-volume-dc", "provider": "runpod",
+        self.db("UPDATE runs SET gpu=? WHERE id=?", json.dumps({"preset": "runpod-serverless-global", "provider": "runpod",
                                                                "arm_id": "a", "a_cents": "40.00", "until": 1.0,
                                                                "reserve_cents": "33.00", "bound_cents": "9.10",
                                                                "completed": True, "error": None, "extra": "dropped"}),
@@ -239,7 +240,7 @@ class PresetParityTests(Base):
     availability of the instance alone (`with_worker` is for the list and the estimate, which show what the worker
     knows); the texts of the refusals of the GPU presets."""
 
-    UNAVAILABLE = {"presets": {"runpod-serverless-volume-dc": {"available": False, "code": "server_cap"},
+    UNAVAILABLE = {"presets": {"runpod-serverless-global": {"available": False, "code": "server_cap"},
                                "modal-base": {"available": False, "code": "server_key_missing"}}, "ledgers": {}}
 
     def test_a_preset_and_its_options_with_the_heartbeat_of_another_worker(self):
@@ -274,7 +275,7 @@ class PresetParityTests(Base):
         self.assertFalse(transit.startswith("The Datalab route"))
         self.assertIn("Datalab", transit)
         self.assertIn("GPU", transit)
-        refused = self.post("/api/v1/gpu/arm", {"gpu_preset": "runpod-serverless-volume-dc", "transit_confirmed": False})
+        refused = self.post("/api/v1/gpu/arm", {"gpu_preset": "runpod-serverless-global", "transit_confirmed": False})
         self.assertEqual(refused.json()["error"], transit)
 
 
@@ -285,7 +286,7 @@ class CliTests(Base):
         pdf = Path(self.temp.name) / "a.pdf"
         pdf.write_bytes(PDF)
         code, body = self.mdf("submit", str(pdf), "--preset", "batch", "--confirm-transit")
-        self.assertEqual((code, body["state"], body["options"]["gpu_preset"]), (0, "queued", "runpod-serverless-volume-dc"))
+        self.assertEqual((code, body["state"], body["options"]["gpu_preset"]), (0, "queued", "runpod-serverless-global"))
 
     def test_the_help_of_the_transit_names_both_routes(self):
         """`--confirm-transit` of `mdf submit` and `mdf retry` is for Datalab and for the GPU presets (C-DB-NB2.3)."""
@@ -311,39 +312,42 @@ class CliTests(Base):
     def test_the_same_services(self):
         code, body = self.mdf("gpu", "session")
         self.assertEqual((code, body["session"]), (0, None))
-        code, body = self.mdf("gpu", "arm", "runpod-serverless-volume-dc")
+        code, body = self.mdf("gpu", "arm", "runpod-serverless-global")
         self.assertEqual((code, body.get("code")), (1, "transit_not_confirmed"))
-        code, body = self.mdf("gpu", "arm", "runpod-serverless-volume-dc", "--confirm-transit")
+        code, body = self.mdf("gpu", "arm", "runpod-serverless-global", "--confirm-transit")
         self.assertEqual((code, body["state"]), (0, "pending"))
-        code, body = self.mdf("gpu", "disarm", "runpod-serverless-volume-dc")
+        code, body = self.mdf("gpu", "disarm", "runpod-serverless-global")
         self.assertEqual((code, body["kind"]), (0, "disarm"))
         code, body = self.mdf("gpu", "estimate", "modal-base")
         self.assertEqual((code, body["provider"]), (0, "modal"))
 
 
-GLOBAL = "runpod-serverless-global"                       # experimental since the commit of data of MFL056 M6
+GLOBAL = "runpod-serverless-global"                       # supported since MFL058 (experimental from MFL056 M6)
 WIDE = "runpod-serverless-global-wide"                    # designed: never run live
-LISTED = dict(ENABLED, gpu_presets=ENABLED["gpu_presets"] + "," + GLOBAL)
-GLOBAL_GPU = GPU.replace("runpod-serverless-volume-dc", GLOBAL)
+LISTED = ENABLED                                          # MFL058 (D3): the RunPod preset of the instance
+NOT_LISTED = dict(ENABLED, gpu_presets="modal-base")
+GLOBAL_GPU = GPU
 
 
 class GlobalPresetNotListedTests(Base):
-    """SOL-DIFF-C5, the twins of MFL056 (D.2) on the preset on a global volume, through HTTP and the CLI, on the instance
-    of today: an `experimental` preset is refused while the instance does not list it (`gpu_preset_not_enabled`), a
-    `designed` one always (`gpu_preset_unverified`), at the arm, the job and the estimate, with their texts."""
+    """SOL-DIFF-C5, the twins of MFL056 (D.2) on the preset on a global volume, through HTTP and the CLI: a preset is
+    refused while the instance does not list it (`gpu_preset_not_enabled`; MFL058: the supported global preset on an
+    instance with Modal only), a `designed` one always (`gpu_preset_unverified`), at the arm, the job and the estimate,
+    with their texts."""
+    INSTANCE = NOT_LISTED
     mdf = CliTests.mdf
 
-    def test_the_experimental_preset_not_listed(self):
+    def test_the_global_preset_not_listed(self):
         answer = self.post("/api/v1/gpu/arm", {"gpu_preset": GLOBAL, "transit_confirmed": True})
         self.assertEqual((answer.status_code, answer.json()["code"]), (409, "gpu_preset_not_enabled"))
         headers = dict(self.headers, **{"x-filename": "a.pdf"})
         job = self.client.post("/api/v1/runs?" + GLOBAL_GPU, content=PDF, headers=headers)
         self.assertEqual((job.status_code, job.json()["code"]), (409, "gpu_preset_not_enabled"))
         e = self.client.get("/api/v1/gpu/estimate?preset=" + GLOBAL).json()
-        self.assertEqual((e["status"], e["available"], e["code"]), ("experimental", False, "gpu_preset_not_enabled"))
+        self.assertEqual((e["status"], e["available"], e["code"]), ("supported", False, "gpu_preset_not_enabled"))
         gpus = {g["name"]: g for g in self.client.get("/api/v1/presets").json()["gpu_presets"]}
         self.assertEqual((gpus[GLOBAL]["enabled"], gpus[GLOBAL]["available"], gpus[GLOBAL]["status"]),
-                         (False, False, "experimental"))
+                         (False, False, "supported"))
         code, body = self.mdf("gpu", "arm", GLOBAL, "--confirm-transit")
         self.assertEqual((code, body.get("code")), (1, "gpu_preset_not_enabled"))
         self.assertEqual(self.db("SELECT * FROM gpu_requests"), [])
@@ -354,11 +358,13 @@ class GlobalPresetNotListedTests(Base):
         self.assertEqual((answer.status_code, answer.json()["code"], answer.json()["error"]),
                          (409, "gpu_preset_unverified", text))
         headers = dict(self.headers, **{"x-filename": "a.pdf"})
-        job = self.client.post("/api/v1/runs?" + GPU.replace("runpod-serverless-volume-dc", WIDE), content=PDF,
+        job = self.client.post("/api/v1/runs?" + GPU.replace("runpod-serverless-global", WIDE), content=PDF,
                                headers=headers)
         self.assertEqual((job.status_code, job.json()["code"]), (409, "gpu_preset_unverified"))
         e = self.client.get("/api/v1/gpu/estimate?preset=" + WIDE).json()
         self.assertEqual((e["status"], e["available"], e["code"]), ("designed", False, "gpu_preset_unverified"))
+        self.assertIn("; a designed preset, never run live", e["notice"])                # MFL058 (App. F.2)
+        self.assertNotIn("an designed", e["notice"])
         gpus = {g["name"]: g for g in self.client.get("/api/v1/presets").json()["gpu_presets"]}
         self.assertEqual((gpus[WIDE]["available"], gpus[WIDE]["code"]), (False, "gpu_preset_unverified"))
         code, body = self.mdf("gpu", "arm", WIDE, "--confirm-transit")
@@ -388,12 +394,10 @@ class GlobalPresetNotListedTests(Base):
 
 
 class GlobalPresetListedTests(Base):
-    """SOL-DIFF-C5: the experimental preset listed by the instance, through HTTP and the CLI: the arm ahead, a job and
-    the disarm of its jobs, the estimate (status, data centers, notice), the refusals that only the worker knows
-    (`gpu_volume_unverified`, `worker_outside_data_centers`) as the readiness and the session carry them. Not twinned:
-    `test_a_preset_with_the_heartbeat_of_another_worker` and `PresetParityTests` go through the conversion presets of
-    the instance (`batch`), which name the presets of today until run 5 (H.4); `WebUiTests` read the page, which has no
-    branch of the preset (the GPU presets come from the API, as tested here)."""
+    """SOL-DIFF-C5: the preset on a global volume listed by the instance (MFL058: supported, the RunPod preset of
+    `ENABLED`), through HTTP and the CLI: the arm ahead, a job and the disarm of its jobs, the estimate (status, data
+    centers, notice), the refusals that only the worker knows (`gpu_volume_unverified`, `worker_outside_data_centers`)
+    as the readiness and the session carry them."""
     INSTANCE = LISTED
     mdf = CliTests.mdf
 
@@ -406,24 +410,33 @@ class GlobalPresetListedTests(Base):
         jobs = [self.client.post("/api/v1/runs?" + GLOBAL_GPU, content=PDF, headers=headers) for _ in range(2)]
         self.assertEqual([j.status_code for j in jobs], [202, 202], jobs[0].text)
         self.assertEqual(jobs[0].json()["options"]["gpu_preset"], GLOBAL)
-        other = self.client.post("/api/v1/runs?" + GPU, content=PDF, headers=headers).json()["id"]
+        other = self.client.post("/api/v1/runs?" + GPU.replace(GLOBAL, "modal-base"), content=PDF,
+                                 headers=headers).json()["id"]                     # a job of another preset stays
         answer = self.post("/api/v1/gpu/disarm", {"gpu_preset": GLOBAL})
         self.assertEqual(answer.json()["cancelled"], {"running": 0, "queued": 2})
         self.assertEqual(dict(self.db("SELECT id, state FROM runs"))[other], "queued")
         self.assertEqual(self.db("SELECT gpu_preset, kind FROM gpu_requests ORDER BY created"),
                          [(GLOBAL, "arm"), (GLOBAL, "disarm")])
 
-    def test_the_estimate_of_the_experimental_preset(self):
+    def test_the_estimate_of_the_global_preset(self):
         from markdown_for_llms.gpu import presets
         p = presets.load()[GLOBAL]
         e = self.client.get("/api/v1/gpu/estimate?preset=" + GLOBAL).json()
         self.assertEqual((e["status"], e["available"], e["provider"], e["region"]),
-                         ("experimental", True, "runpod", p["data_centers"]))
-        self.assertIn("an experimental preset, not measured yet", e["notice"])
+                         ("supported", True, "runpod", p["data_centers"]))
+        # MFL058 (App. F.2): a supported preset has no word of its status; its measures come with the estimate
+        self.assertNotIn("; an experimental preset", e["notice"])
+        self.assertNotIn("; a designed preset", e["notice"])
+        self.assertNotIn("not measured", e["notice"])
+        self.assertEqual(e["measures"], p["measures"])
         self.assertIn(", ".join(p["data_centers"]), e["notice"])
         self.assertEqual((e["provisional"], e["quality"]), (True, "unverified"))
         code, body = self.mdf("gpu", "estimate", GLOBAL)
-        self.assertEqual((code, body["status"], body["region"]), (0, "experimental", p["data_centers"]))
+        self.assertEqual((code, body["status"], body["region"]), (0, "supported", p["data_centers"]))
+        # the experimental status (no preset of the file since MFL058) sends to the measures before the transit
+        notice = services.gpu_notice(GLOBAL, dict(p, status="experimental"))
+        self.assertIn("; an experimental preset: read its measures before sending", notice)
+        self.assertNotIn("not measured", notice)
 
     def test_the_refusals_that_only_the_worker_knows(self):
         for code in ("gpu_volume_unverified", "worker_outside_data_centers"):

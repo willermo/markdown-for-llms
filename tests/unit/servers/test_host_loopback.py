@@ -99,8 +99,10 @@ class ExampleTests(unittest.TestCase):
                 self.assertEqual(ep.provider, entry["kind"])
                 for key in ep.key_env:
                     self.assertRegex(key, r"_(KEY|SECRET|TOKEN|TOKEN_ID|BEARER)$")
+        # MFL058: the supported presets of rented GPUs, the superseded preset of CA-MTL-1 out
         self.assertEqual(sorted(e["preset"] for e in doc["servers"].values()),
-                         ["modal-base", "runpod-serverless-global", "runpod-serverless-volume-dc"])
+                         ["modal-base", "runpod-serverless-global"])
+        self.assertEqual(doc["servers"][doc["default"]]["preset"], "runpod-serverless-global")
 
 
 if __name__ == "__main__":

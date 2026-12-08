@@ -36,9 +36,9 @@
       ]
     },
     "runpod-serverless-volume-dc": {
-      "status": "supported",
-      "superseded_by": null,
-      "reason": null,
+      "status": "superseded",
+      "superseded_by": "runpod-serverless-global",
+      "reason": "the global preset met the criteria of the live tests of November and December 2026; the network volume of CA-MTL-1 is to be retired",
       "provider": "runpod",
       "mode": "serverless",
       "data_center": "CA-MTL-1",
@@ -61,7 +61,11 @@
         {"what": "readiness from the request, cold, with the engine (D18)", "value": "349.8-704.8 s", "date": "2026-11-22",
          "hardware": "NVIDIA RTX A5000", "source": "MFL045, colds in CA-MTL-1"},
         {"what": "32 concurrent pages (EU-SE-1)", "value": "14.35 s", "date": "2026-11-21", "hardware": "NVIDIA RTX A5000",
-         "source": "MFL033 N5b"}
+         "source": "MFL033 N5b"},
+        {"what": "readiness from the request, cold, D19, in the hours of the global preset", "value": "486.9-672.0 s (3 colds)",
+         "date": "2026-12-01", "hardware": "NVIDIA RTX A5000", "source": "MFL058, colds in CA-MTL-1"},
+        {"what": "D19 (7 pages) converted, cold", "value": "510.6-695.6 s (3 colds)", "date": "2026-12-01",
+         "hardware": "NVIDIA RTX A5000", "source": "MFL058, colds in CA-MTL-1"}
       ]
     },
     "runpod-serverless-volume-eu-se-1": {
@@ -94,7 +98,7 @@
       ]
     },
     "runpod-serverless-global": {
-      "status": "experimental",
+      "status": "supported",
       "superseded_by": null,
       "reason": null,
       "provider": "runpod",
@@ -112,7 +116,19 @@
       "levers": {"compile_cache": ["4a4e4b489b7c16c148646da1c80506c926b17326723def433a050bcbbafa8911"], "arm_ahead_s": 420},
       "seconds": {"ready_within": 900, "read_timeout": 300, "page_seconds": 30, "cold_start_s": 480, "w1_s": 900,
                   "tail_idle_s": 90, "tail_fault_s": 385, "idle_s": 60},
-      "measures": []
+      "measures": [
+        {"what": "readiness from the request, cold, D19, on 2026-11-30 and 2026-12-01", "value": "409.6-624.4 s (6 colds)",
+         "date": "2026-12-01", "hardware": "NVIDIA RTX A5000", "source": "MFL058, colds on a global volume"},
+        {"what": "D19 (7 pages) converted, cold", "value": "435.3-648.8 s (6 colds)", "date": "2026-12-01",
+         "hardware": "NVIDIA RTX A5000", "source": "MFL058, colds on a global volume"},
+        {"what": "copy and verification of the weights from the global volume", "value": "9.2-40.1 s (7 workers)",
+         "date": "2026-12-01", "hardware": "NVIDIA RTX A5000", "source": "MFL058, colds on a global volume"},
+        {"what": "32 concurrent pages (CA-MTL-1)", "value": "12.1 s", "date": "2026-11-30", "hardware": "NVIDIA RTX A5000",
+         "source": "MFL058, colds on a global volume"},
+        {"what": "GPU seconds billed for a cold session with D19, and their cost at the list price of 0.75 $/h (RunPod catalogue, 2026-11-30)",
+         "value": "244.0-307.0 s, 5.08-6.40 cents (6 colds)", "date": "2026-12-01", "hardware": "NVIDIA RTX A5000",
+         "source": "MFL058, colds on a global volume"}
+      ]
     },
     "runpod-serverless-global-wide": {
       "status": "designed",

@@ -13,7 +13,7 @@ from markdown_for_llms.gpu import presets
 
 ROOT = Path(__file__).resolve().parents[3]
 TABLE = presets.endpoint_table()
-RUNPOD = {"kind": "runpod", "preset": "runpod-serverless-volume-dc", "resource": "mdf-surya",
+RUNPOD = {"kind": "runpod", "preset": "runpod-serverless-global", "resource": "mdf-surya",
           "url": "https://ep123.api.runpod.ai"}
 MODAL = {"kind": "modal", "preset": "modal-base", "resource": "mdf-surya",
          "url": "https://ws--mdf-surya-serve.modal.run"}
@@ -40,12 +40,12 @@ class Base(unittest.TestCase):
 class ExpansionTests(Base):
     def test_the_values_of_the_preset(self):
         ep = servers.endpoint("rp", RUNPOD, TABLE)
-        fields = TABLE["runpod-serverless-volume-dc"]["fields"]
+        fields = TABLE["runpod-serverless-global"]["fields"]
         for key, value in fields.items():
             with self.subTest(field=key):
                 self.assertEqual(getattr(ep, key), value)
         self.assertEqual((ep.kind, ep.provider, ep.preset, ep.resource), ("runpod", "runpod",
-                                                                           "runpod-serverless-volume-dc", "mdf-surya"))
+                                                                           "runpod-serverless-global", "mdf-surya"))
         self.assertEqual(ep.key_env, ["RUNPOD_API_KEY"])
         modal = servers.endpoint("md", MODAL, TABLE)
         self.assertEqual((modal.gpu, modal.ready_within, modal.cold_start_s, modal.key_env),
@@ -75,14 +75,14 @@ class ExpansionTests(Base):
 
     def test_the_record_names_the_preset(self):
         record = servers.endpoint("rp", RUNPOD, TABLE).record()
-        self.assertEqual((record["preset"], record["resource"]), ("runpod-serverless-volume-dc", "mdf-surya"))
-        plain = servers.endpoint("rp", dict(TABLE["runpod-serverless-volume-dc"]["fields"], kind="runpod",
+        self.assertEqual((record["preset"], record["resource"]), ("runpod-serverless-global", "mdf-surya"))
+        plain = servers.endpoint("rp", dict(TABLE["runpod-serverless-global"]["fields"], kind="runpod",
                                             url=RUNPOD["url"])).record()
         self.assertNotIn("preset", plain)
         self.assertNotIn("resource", plain)
 
     def test_a_value_fixed_by_the_preset_written_by_hand(self):
-        for key, value in dict(TABLE["runpod-serverless-volume-dc"]["fields"], provider="runpod").items():
+        for key, value in dict(TABLE["runpod-serverless-global"]["fields"], provider="runpod").items():
             with self.subTest(field=key):
                 self.refused(lambda: servers.endpoint("rp", dict(RUNPOD, **{key: value}), TABLE))
 
@@ -102,7 +102,7 @@ class ExpansionTests(Base):
 
     def test_the_file(self):
         path = self.file({"default": "rp", "servers": {"rp": RUNPOD, "md": MODAL, "cpu": {"kind": "cpu"}}})
-        self.assertEqual(servers.load(path, presets=TABLE).preset, "runpod-serverless-volume-dc")
+        self.assertEqual(servers.load(path, presets=TABLE).preset, "runpod-serverless-global")
         self.assertEqual(servers.load(path, "cpu", presets=TABLE).kind, "cpu")
         self.assertEqual(servers.load(path, "cpu").kind, "cpu")                    # the table only for a preset
         self.refused(lambda: servers.load(path))

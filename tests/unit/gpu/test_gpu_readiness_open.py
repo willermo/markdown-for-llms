@@ -13,7 +13,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gpu_harness import JOBS, PDF, Instance  # noqa: E402
 
-PRESET = "runpod-serverless-volume-dc"
+PRESET = "runpod-serverless-global"
 
 
 class TestTheReadinessOfAnOpenSession(unittest.TestCase):

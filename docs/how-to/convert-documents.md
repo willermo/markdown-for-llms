@@ -158,16 +158,16 @@ A GPU preset fixes where and how the inference runs on a rented GPU: provider, d
 | Preset | Status | Provider and place | Volume | GPU |
 | --- | --- | --- | --- | --- |
 | `modal-base` | supported | Modal, the region Modal chooses | the Volume `mdf-surya-weights` | L4, else A10G (A10 or A10G seen) |
-| `runpod-serverless-volume-dc` | supported | RunPod serverless, CA-MTL-1 | network volume `HIGH_PERFORMANCE`, 10 GB | `AMPERE_24` (RTX A5000 seen) |
+| `runpod-serverless-volume-dc` | superseded by `runpod-serverless-global` | RunPod serverless, CA-MTL-1 | network volume `HIGH_PERFORMANCE`, 10 GB, to be retired | `AMPERE_24` (RTX A5000 seen) |
 | `runpod-serverless-volume-eu-se-1` | superseded by `runpod-serverless-volume-dc` | RunPod serverless, EU-SE-1 | network volume `STANDARD`, 10 GB, deleted | `AMPERE_24` |
-| `runpod-serverless-global` | experimental | RunPod serverless, the data centers of its list (Secure Cloud by the catalogue of RunPod, read at every arm) | global volume `mdf-surya-weights-global` | `AMPERE_24` (RTX A5000 seen) |
+| `runpod-serverless-global` | supported | RunPod serverless, the data centers of its list (Secure Cloud by the catalogue of RunPod, read at every arm) | global volume `mdf-surya-weights-global` | `AMPERE_24` (RTX A5000 seen) |
 | `runpod-serverless-global-wide` | designed, never run | RunPod serverless, a wider list of data centers | the same global volume | `AMPERE_24` (the other cards of the pool: never run) |
 
-A superseded preset is listed for its measures and never used; a designed preset was never run and cannot be enabled (`gpu_preset_unverified`); an experimental preset can be enabled and is not measured yet. A preset on a global volume of a provider that has none is refused (`gpu_volume_unsupported`). An endpoint of `servers.json` names its preset with only five fields:
+A superseded preset is listed for its measures and never used; a designed preset was never run and cannot be enabled (`gpu_preset_unverified`); an experimental preset can be enabled, and its measures have not made it supported. A preset on a global volume of a provider that has none is refused (`gpu_volume_unsupported`). An endpoint of `servers.json` names its preset with only five fields:
 
 ```json
 {"default": "batch-gpu", "servers": {
-  "batch-gpu": {"kind": "runpod", "preset": "runpod-serverless-volume-dc", "resource": "mdf-surya",
+  "batch-gpu": {"kind": "runpod", "preset": "runpod-serverless-global", "resource": "mdf-surya-global-0a1b2c",
                 "url": "https://<endpoint id>.api.runpod.ai"},
   "modal-gpu": {"kind": "modal", "preset": "modal-base", "resource": "mdf-surya",
                 "url": "https://<workspace>--mdf-surya-serve.<region>.modal.run"}}}
@@ -458,7 +458,7 @@ A conversion preset says how a document is converted: route, mode of the GPU rou
 | --- | --- |
 | `local-fast` | the route of the matrix for each format on this computer: Marker `fast` for pages and images |
 | `quality-now` | pages and images on a GPU of Modal (`marker-server`, `balanced`, `modal-base`) |
-| `batch` | pages and images on a GPU of RunPod (`marker-server`, `balanced`, `runpod-serverless-volume-dc`) |
+| `batch` | pages and images on a GPU of RunPod (`marker-server`, `balanced`, `runpod-serverless-global`) |
 | `datalab` | pages and images with Datalab, `balanced` |
 
 `quality-now` and `batch` run on a GPU preset of the instance ([The GPU session of the archive](#the-gpu-session-of-the-archive)): when the instance does not enable it they are listed and unavailable with their code (`gpu_preset_not_enabled`, `server_cap` with a cap of 0, `session_orphaned` while a window of the provider waits for the bill). You add presets of your own with the same fields and choose your default:
@@ -489,7 +489,7 @@ Before anything is armed the worker opens a session only when it fits: no orphan
 
 The Web UI shows, before you send a job with a GPU preset, the provider, its region and GPU, where the page images go, the reserve and window of a session now, its minimum reserve, about how much a start and a page cost and the measures of the preset with their date, hardware and source (provisional values, quality not verified); "Convert" stays disabled until the transit is confirmed. The same estimate is `GET /api/v1/gpu/estimate?preset=NAME` and `mdf gpu estimate NAME`. A job then shows the reserve and the measured limit of its attempt: an upper bound, not a bill.
 
-To arm ahead (RunPod only: see [Arm ahead](#arm-ahead)), confirm the transit and press "Arm ahead", or `mdf gpu arm runpod-serverless-volume-dc --confirm-transit`, or `POST /api/v1/gpu/arm` with `{"gpu_preset": …, "transit_confirmed": true}`: the worker arms between two jobs (a request older than 10 minutes is refused), and the session closes by itself when its window can no longer hold a page (264 s after the arm with a reserve of 0.30 USD). "Disarm" in the section "GPU session" (or `mdf gpu disarm NAME`, `POST /api/v1/gpu/disarm` with `{"gpu_preset": …}`) stops the session at once: the conversions of that preset in progress and in the queue are cancelled. `GET /api/v1/gpu/session` and `mdf gpu session` give the state of the session.
+To arm ahead (RunPod only: see [Arm ahead](#arm-ahead)), confirm the transit and press "Arm ahead", or `mdf gpu arm runpod-serverless-global --confirm-transit`, or `POST /api/v1/gpu/arm` with `{"gpu_preset": …, "transit_confirmed": true}`: the worker arms between two jobs (a request older than 10 minutes is refused), and the session closes by itself when its window can no longer hold a page (264 s after the arm with a reserve of 0.30 USD). "Disarm" in the section "GPU session" (or `mdf gpu disarm NAME`, `POST /api/v1/gpu/disarm` with `{"gpu_preset": …}`) stops the session at once: the conversions of that preset in progress and in the queue are cancelled. `GET /api/v1/gpu/session` and `mdf gpu session` give the state of the session.
 
 The ledger of the instance is `MDF_GPU_LEDGER_DIR/spend.jsonl`; give the same file to `mdf convert --spend-ledger` and the same folder to `mdf bench run --runs-dir` so that they and the archive never arm the same endpoint at once (`provider_not_idle` in both directions). If Modal has no GPU for 300 s, the job fails with `modal_no_capacity` ("Modal had no GPU: retry later or choose the preset Batch (RunPod)"); the provider is never changed for you. When a worker stops with a session armed, its next start disarms the endpoint before taking any job and holds the window as an orphan at the cap of the provider until you reconcile it with the bill ([A window that cannot be certified](#a-window-that-cannot-be-certified)); the section "GPU session" shows the command. If it cannot close such a window (its ledger missing, a key missing, no zero), the worker stops before any job with `gpu_unrecoverable` and the commands that close it by hand. A session that cannot be certified is shown as "GPU session not certified" with the same command.
 

@@ -72,7 +72,7 @@ class ParityTests(unittest.TestCase):
 
 GPU = {"route": "marker-server", "server_mode": "balanced", "gpu_preset": "modal-base", "transit_confirmed": True}
 GPU_CASES = [
-    GPU, dict(GPU, server_mode="accurate", ocr="force", lang="it"), dict(GPU, gpu_preset="runpod-serverless-volume-dc"),
+    GPU, dict(GPU, server_mode="accurate", ocr="force", lang="it"), dict(GPU, gpu_preset="runpod-serverless-global"),
     dict(GPU, preset="quality-now"),
     # refused
     {"route": "marker-server"}, dict(GPU, transit_confirmed=False), dict(GPU, server_mode=None), dict(GPU, server_mode="x"),
@@ -108,7 +108,7 @@ class GpuParityTests(unittest.TestCase):
         return api, worker
 
     def test_the_same_refusals_with_the_settings_of_the_instance(self):
-        enabled = self.service(gpu_presets="modal-base,runpod-serverless-volume-dc", gpu_cap_usd_modal="3",
+        enabled = self.service(gpu_presets="modal-base,runpod-serverless-global", gpu_cap_usd_modal="3",
                                gpu_cap_usd_runpod="2", gpu_session_cap_usd="0.5")
         bare = self.service()
         capped = self.service(gpu_presets="modal-base", gpu_session_cap_usd="0.5")

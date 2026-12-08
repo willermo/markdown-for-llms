@@ -61,23 +61,30 @@ class Base(unittest.TestCase):
 
 class TestOpening(Base):
     def test_a_job_on_runpod_and_its_window(self):
+        """MFL058 (D3): on the global preset, the readings `state` of the data centers every 30 s once armed (H.6 of
+        MFL056) and the lever of its cache (P2b, verified by P2v); the profile of a network volume is its twin."""
         inst = Instance(self)
         w = inst.worker()
         job = inst.submit()
         run = process(inst, w)
         self.assertEqual(run["state"], "completed", run["error"])
-        self.assertEqual(inst.calls(), ["state", "arm"])
+        # the clock thread reads the placement in a child of its own, which the job never waits for: the job can end
+        # before that child records its call
+        wait_for(lambda: "state" in inst.calls()[2:], what="a reading of the placement by the clock after the arm")
+        calls = inst.calls()
+        self.assertEqual(calls[:2], ["state", "arm"])
+        self.assertEqual(set(calls[2:]), {"state"})                   # the placement, read in a child, every 30 s
         arm, = inst.rows("arm")
         self.assertEqual((arm["a_cents"], arm["window_s"], arm["z_s"], arm["tail_s"]), ("40.00", 1703, 120, 30))
-        self.assertEqual(arm["levers"], providers.levers_text("compile-cache:" + "6222ea36b0e660ccbd89b25386a30aab3dbaec14"
-                                                              "231bd36e7aae4f3b9751e7f4", "runpod"))
+        self.assertEqual(arm["levers"], providers.levers_text("compile-cache:" + "4a4e4b489b7c16c148646da1c80506c926b1"
+                                                              "7326723def433a050bcbbafa8911", "runpod"))
         self.assertEqual(inst.provider_state()["levers"], arm["levers"])            # the levers of the preset only
         gpu = gpu_of(run)
         self.assertEqual((gpu["preset"], gpu["provider"], gpu["arm_id"], gpu["a_cents"], gpu["completed"]),
-                         (inst.preset_name, "runpod", arm["arm_id"], "40.00", True))
+                         ("runpod-serverless-global", "runpod", arm["arm_id"], "40.00", True))
         self.assertEqual(inst.sessions()[0]["state"], "linger")
         self.close_idle(inst, w)
-        self.assertEqual(inst.calls(), ["state", "arm", "disarm", "zero"])
+        self.assertEqual([c for c in inst.calls() if c != "state"], ["arm", "disarm", "zero"])
         session, = inst.sessions()
         self.assertEqual((session["state"], session["reason"]), ("closed", "idle"))
         self.assertEqual([r["kind"] for r in inst.rows()], ["arm", "reserve", "complete", "disarm"])
@@ -136,9 +143,12 @@ class TestOpening(Base):
                 self.assertEqual(gpu_of(run)["error"], {"class": "Refusal", "op": "server_cap", "http": None})
 
     def test_refusals_at_the_reading(self):
+        """MFL058 (D3): the pins that the profile of a global volume reads (its data centers, the volume mounted); the
+        class and the data center of a network volume are in its twin."""
         for state, code in (({"armed": True}, "provider_not_idle"), ({"busy": True}, "provider_not_idle"),
-                            ({"volume": {"type": "STANDARD"}}, "endpoint_out_of_pins"),
-                            ({"volume": {"dataCenter": "EU-SE-1"}}, "endpoint_out_of_pins"),
+                            ({"endpoint": {"dataCenterIds": ["CA-MTL-1"]}}, "endpoint_out_of_pins"),
+                            ({"endpoint": {"mounts": {"global": [{"volumeId": "gv9"}], "network": []}}},
+                             "endpoint_out_of_pins"),
                             ({"url": "https://ep9.api.runpod.ai"}, "server_not_configured"),
                             ({"fail": {"state": 1}}, "server_unavailable")):
             with self.subTest(state=state):

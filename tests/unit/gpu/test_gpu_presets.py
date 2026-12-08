@@ -56,11 +56,17 @@ class TheFileTests(Base):
                                          "runpod-serverless-global-wide", "runpod-serverless-volume-dc",
                                          "runpod-serverless-volume-eu-se-1"])
         self.assertEqual({n: p["status"] for n, p in found.items()}, {
-            "modal-base": "supported", "runpod-serverless-volume-dc": "supported",
+            "modal-base": "supported", "runpod-serverless-volume-dc": "superseded",
             "runpod-serverless-volume-eu-se-1": "superseded", "gpu-local": "supported", "gpu-remote": "supported",
-            "runpod-serverless-global": "experimental", "runpod-serverless-global-wide": "designed"})
+            "runpod-serverless-global": "supported", "runpod-serverless-global-wide": "designed"})
         old = found["runpod-serverless-volume-eu-se-1"]
         self.assertEqual(old["superseded_by"], "runpod-serverless-volume-dc")
+        # MFL058 (App. F.3 of the plan): the global preset met the criteria C1-C7; Montréal "to be retired" until the
+        # deletion of its resources is attested (App. H), never "removed" here
+        self.assertEqual((found["runpod-serverless-volume-dc"]["superseded_by"],
+                          found["runpod-serverless-volume-dc"]["reason"]),
+                         ("runpod-serverless-global", "the global preset met the criteria of the live tests of November "
+                          "and December 2026; the network volume of CA-MTL-1 is to be retired"))
         self.assertEqual((old["data_center"], old["volume"]["class"]), ("EU-SE-1", "STANDARD"))
         dc = found["runpod-serverless-volume-dc"]
         self.assertEqual((dc["data_center"], dc["volume"]["class"], dc["volume"]["size_gb"]),
@@ -96,10 +102,12 @@ class TheFileTests(Base):
 
     def test_the_compile_caches_of_the_supported_presets_are_the_levers_adopted(self):
         """MFL049 (d): the SHA-256 of the caches live in the presets; the levers of an arm without `--levers` are those
-        of the supported presets, 6222ea36 for RunPod since the move to CA-MTL-1 (d3818054 stays in the superseded
-        preset, whose volume was deleted)."""
+        of the supported presets. MFL058: 4a4e4b48 for RunPod, the archive of the global volume (MFL056 P2b), since
+        the global preset is the supported one; 6222ea36 (CA-MTL-1) and d3818054 (EU-SE-1, deleted) stay in their
+        superseded presets."""
         self.assertEqual(watchdog.cache_shas(watchdog.levers(pv.DEFAULT_LEVERS)), sorted(presets.compile_caches()))
-        self.assertIn("6222ea36b0e660ccbd89b25386a30aab3dbaec14231bd36e7aae4f3b9751e7f4", pv.DEFAULT_LEVERS)
+        self.assertIn("4a4e4b489b7c16c148646da1c80506c926b17326723def433a050bcbbafa8911", pv.DEFAULT_LEVERS)
+        self.assertNotIn("6222ea36b0e660ccbd89b25386a30aab3dbaec14231bd36e7aae4f3b9751e7f4", pv.DEFAULT_LEVERS)
         self.assertNotIn("d38180544831bf3c0d1a45712e25f125ff4d18a9929012376f844a2224e0ff73", pv.DEFAULT_LEVERS)
         self.assertEqual(pv.levers_text(pv.DEFAULT_LEVERS), pv.DEFAULT_LEVERS)
 
@@ -112,10 +120,10 @@ class TheFileTests(Base):
             "ready_within": 900, "read_timeout": 140, "page_seconds": 30, "cold_start_s": 480, "w1_s": 900,
             "tail_idle_s": 90, "tail_fault_s": 225})
         table = presets.endpoint_table()
-        self.assertEqual(table["runpod-serverless-volume-dc"]["fields"]["gpu"], "AMPERE_24")
+        self.assertEqual(table["runpod-serverless-global"]["fields"]["gpu"], "AMPERE_24")
         self.assertEqual({n: e["refusal"] for n, e in table.items()}, {
-            "modal-base": None, "runpod-serverless-volume-dc": None, "gpu-local": None, "gpu-remote": None,
-            "runpod-serverless-volume-eu-se-1": codes.GPU_PRESET_SUPERSEDED,
+            "modal-base": None, "runpod-serverless-volume-dc": codes.GPU_PRESET_SUPERSEDED, "gpu-local": None,
+            "gpu-remote": None, "runpod-serverless-volume-eu-se-1": codes.GPU_PRESET_SUPERSEDED,
             "runpod-serverless-global": None,
             "runpod-serverless-global-wide": codes.GPU_PRESET_UNVERIFIED})
         self.assertEqual({n: (e["kind"], e["key_env"]) for n, e in table.items()}, {
@@ -142,7 +150,7 @@ class TheFileTests(Base):
         found = presets.load()
         self.assertEqual({n: presets.traits(p) for n, p in found.items() if p["status"] == "supported"}, {
             "modal-base": {"costs": True, "arms": True, "leaves_machine": True},
-            "runpod-serverless-volume-dc": {"costs": True, "arms": True, "leaves_machine": True},
+            "runpod-serverless-global": {"costs": True, "arms": True, "leaves_machine": True},
             "gpu-local": {"costs": False, "arms": False, "leaves_machine": False},
             "gpu-remote": {"costs": False, "arms": False, "leaves_machine": True}})
         self.assertEqual(set(presets.TRAITS), set(presets.PROVIDERS))
@@ -192,6 +200,10 @@ class TheSchemaTests(Base):
         self.refused(self.changed(modal, lambda p: p["volume"].update(size_gb=10)))
         self.refused(self.changed(modal, lambda p: p.update(data_center="EU-SE-1")))
         rp = "runpod-serverless-volume-dc"
+        # MFL058 (D3): the rules of a network volume on Montréal made supported in a test document (superseded in the
+        # file since MFL058: a supported preset has neither superseded_by nor reason)
+        self.doc["presets"][rp].update(status="supported", superseded_by=None, reason=None)
+        self.assertEqual(presets.check(self.doc)[rp]["status"], "supported")
         for change in (lambda p: p["volume"].update({"class": None}), lambda p: p["volume"].update(size_gb=None),
                        lambda p: p.update(data_center=None), lambda p: p["volume"].update({"class": "FAST"})):
             with self.subTest(change=change):
@@ -250,8 +262,8 @@ class EnableTests(Base):
         """MFL056 (rewritten by decision, D.3 of the plan, D5): `supported` and `experimental` presets are enabled,
         `designed` (`gpu_preset_unverified`) and `superseded` are not."""
         found = presets.load()
-        self.assertEqual(presets.enable(["modal-base", "runpod-serverless-volume-dc"], found),
-                         ["modal-base", "runpod-serverless-volume-dc"])
+        self.assertEqual(presets.enable(["modal-base", "runpod-serverless-global"], found),
+                         ["modal-base", "runpod-serverless-global"])
         self.assertEqual(presets.enable(["gpu-local", "gpu-remote"], found), ["gpu-local", "gpu-remote"])
         self.assertEqual(presets.enable([], found), [])
         experimental = presets.check(self.changed("runpod-serverless-global", lambda p: p.update(status="experimental")))
@@ -268,6 +280,22 @@ class EnableTests(Base):
                 with self.assertRaises(codes.GpuError) as ctx:
                     presets.enable(names, table)
                 self.assertEqual(ctx.exception.code, code)
+
+    def test_the_superseded_preset_of_mfl058_is_refused(self):
+        """MFL058 (D3): the preset of the network volume of CA-MTL-1, superseded by the global one, is never enabled,
+        alone or with others; a test table where it is supported enables it (the twins of the network profile)."""
+        found = presets.load()
+        self.assertEqual(presets.refusal(found["runpod-serverless-volume-dc"]), codes.GPU_PRESET_SUPERSEDED)
+        for names in (["runpod-serverless-volume-dc"], ["modal-base", "runpod-serverless-volume-dc"],
+                      ["runpod-serverless-global", "runpod-serverless-volume-dc"]):
+            with self.subTest(names=names):
+                with self.assertRaises(codes.GpuError) as ctx:
+                    presets.enable(names, found)
+                self.assertEqual(ctx.exception.code, codes.GPU_PRESET_SUPERSEDED)
+                self.assertIn("runpod-serverless-volume-dc", str(ctx.exception))
+        test_table = presets.check(self.changed("runpod-serverless-volume-dc", lambda p: p.update(
+            status="supported", superseded_by=None, reason=None)))
+        self.assertEqual(presets.enable(["runpod-serverless-volume-dc"], test_table), ["runpod-serverless-volume-dc"])
 
     def test_the_codes_are_closed(self):
         self.assertEqual(len(set(codes.CODES)), 13)                 # MFL056: three more
@@ -298,14 +326,15 @@ class GlobalPresetTests(Base):
                                                                           "name": "mdf-surya-weights-global",
                                                                           "size_gb": None}))
                 self.assertEqual(p["refused_worker"], "exit")
-        # MFL056 M6: the commit of data after P2v (P2g accepted on the billed spend, E-4): experimental, the GPU seen,
-        # the compile cache of P2b verified by P2v, no measure yet; the wide one stays designed until run 5
+        # MFL056 M6: the commit of data after P2v (P2g accepted on the billed spend, E-4): the GPU seen, the compile
+        # cache of P2b verified by P2v; MFL058: its measures (`MeasuresTests`) and, with C1-C7 true, supported; the
+        # wide one stays designed
         state = {n: (found[n]["status"], found[n]["levers"]["compile_cache"], found[n]["measures"],
                      found[n]["gpu"]["observed"]) for n in ("runpod-serverless-global", "runpod-serverless-global-wide")}
         self.assertEqual(state, {
-            "runpod-serverless-global": ("experimental",
-                                         ["4a4e4b489b7c16c148646da1c80506c926b17326723def433a050bcbbafa8911"], [],
-                                         ["NVIDIA RTX A5000"]),
+            "runpod-serverless-global": ("supported",
+                                         ["4a4e4b489b7c16c148646da1c80506c926b17326723def433a050bcbbafa8911"],
+                                         MeasuresTests.GLOBAL, ["NVIDIA RTX A5000"]),
             "runpod-serverless-global-wide": ("designed", [], [], [])})
         self.assertEqual(found["runpod-serverless-global"]["data_centers"], ["CA-MTL-1", "EU-SE-1", "US-CA-2", "US-IL-1"])
         self.assertLess(set(found["runpod-serverless-global"]["data_centers"]),
@@ -338,7 +367,7 @@ class GlobalPresetTests(Base):
             with self.assertRaises(codes.GpuError) as ctx:
                 presets.enable([name], found)
             self.assertEqual(ctx.exception.code, codes.GPU_PRESET_UNVERIFIED)
-        # MFL056 M6: the restricted one is experimental in the file, so it is enabled as it is
+        # MFL058: the restricted one is supported in the file, so it is enabled as it is
         self.assertIsNone(presets.refusal(found["runpod-serverless-global"]))
         self.assertEqual(presets.enable(["runpod-serverless-global"], found), ["runpod-serverless-global"])
         # an experimental preset is enabled; the compile caches of the levers adopted stay those of the supported ones
@@ -353,6 +382,58 @@ class GlobalPresetTests(Base):
                          ("gpu_preset_unverified", "gpu_volume_unverified", "worker_outside_data_centers"))
         self.assertEqual(presets.STATUSES, ("supported", "experimental", "designed", "superseded"))
         self.assertEqual((presets.SCHEMA, self.doc["schema"]), (2, 2))
+
+
+class MeasuresTests(unittest.TestCase):
+    """MFL058 (App. F.1 of the plan, corrections of F2): the measures of the live tests of 2026-11-30 and 2026-12-01,
+    ranges rounded outward from the raw values, each with the last day it was taken; the GPU billed as GPU seconds and
+    their cost at the list price with its source and date, never an amount of the bill of the account."""
+
+    A5000 = "NVIDIA RTX A5000"
+    G, M = "MFL058, colds on a global volume", "MFL058, colds in CA-MTL-1"
+    BILLED = ("GPU seconds billed for a cold session with D19, and their cost at the list price of 0.75 $/h (RunPod "
+              "catalogue, 2026-11-30)")
+    GLOBAL = [
+        {"what": "readiness from the request, cold, D19, on 2026-11-30 and 2026-12-01",
+         "value": "409.6-624.4 s (6 colds)", "date": "2026-12-01", "hardware": A5000, "source": G},
+        {"what": "D19 (7 pages) converted, cold", "value": "435.3-648.8 s (6 colds)", "date": "2026-12-01",
+         "hardware": A5000, "source": G},
+        {"what": "copy and verification of the weights from the global volume", "value": "9.2-40.1 s (7 workers)",
+         "date": "2026-12-01", "hardware": A5000, "source": G},
+        {"what": "32 concurrent pages (CA-MTL-1)", "value": "12.1 s", "date": "2026-11-30", "hardware": A5000,
+         "source": G},
+        {"what": BILLED, "value": "244.0-307.0 s, 5.08-6.40 cents (6 colds)", "date": "2026-12-01",
+         "hardware": A5000, "source": G}]
+    MONTREAL = [
+        {"what": "readiness from the request, cold, with the engine (D18)", "value": "349.8-704.8 s",
+         "date": "2026-11-22", "hardware": A5000, "source": "MFL045, colds in CA-MTL-1"},
+        {"what": "32 concurrent pages (EU-SE-1)", "value": "14.35 s", "date": "2026-11-21", "hardware": A5000,
+         "source": "MFL033 N5b"},
+        {"what": "readiness from the request, cold, D19, in the hours of the global preset",
+         "value": "486.9-672.0 s (3 colds)", "date": "2026-12-01", "hardware": A5000, "source": M},
+        {"what": "D19 (7 pages) converted, cold", "value": "510.6-695.6 s (3 colds)", "date": "2026-12-01",
+         "hardware": A5000, "source": M}]
+
+    def test_the_measures_of_mfl058(self):
+        found = presets.load()
+        self.assertEqual(found["runpod-serverless-global"]["measures"], self.GLOBAL)
+        self.assertEqual(found["runpod-serverless-volume-dc"]["measures"], self.MONTREAL)
+        self.assertEqual(found["runpod-serverless-global-wide"]["measures"], [])
+        # the days of the live tests only; the load ran on 2026-11-30 alone
+        days = {m["date"] for p in found.values() for m in p["measures"] if m["source"].startswith("MFL058")}
+        self.assertEqual(days, {"2026-11-30", "2026-12-01"})
+
+    def test_the_gpu_billed_is_seconds_and_their_cost_at_the_list_price(self):
+        """The cents follow from the seconds at 0.75 $/h, rounded outward (down at the low end, up at the high end):
+        the value is a list price applied to billed seconds, not an amount read from the bill."""
+        from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+        import re
+        billed, = [m for m in presets.load()["runpod-serverless-global"]["measures"] if m["what"] == self.BILLED]
+        lo, hi, c_lo, c_hi = re.fullmatch(r"(\d+\.\d)-(\d+\.\d) s, (\d+\.\d\d)-(\d+\.\d\d) cents \(6 colds\)",
+                                          billed["value"]).groups()
+        cents = lambda s, how: str((Decimal(s) * Decimal("0.75") / 36).quantize(Decimal("0.01"), rounding=how))  # noqa
+        self.assertEqual((cents(lo, ROUND_FLOOR), cents(hi, ROUND_CEILING)), (c_lo, c_hi))
+        self.assertNotIn("invoice", json.dumps(self.GLOBAL + self.MONTREAL))
 
 
 class TheWheelTests(unittest.TestCase):

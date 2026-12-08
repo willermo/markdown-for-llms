@@ -64,8 +64,8 @@ class ReceiptTests(unittest.TestCase):
                 self.assertEqual(exc.code, "gpu_volume_unverified")
                 self.assertEqual((inst.calls(), inst.sessions(), inst.rows()), ([], [], []))
                 item = w.gpu.readiness()["presets"][inst.preset_name]
-                self.assertEqual((item["available"], item["code"], item["preset_status"]),
-                                 (False, "gpu_volume_unverified", "experimental"))
+                self.assertEqual((item["available"], item["code"], item["preset_status"]),   # supported since MFL058
+                                 (False, "gpu_volume_unverified", "supported"))
 
     def test_the_volume_mounted_is_that_of_the_receipt(self):
         inst = Instance(self, state={"endpoint": {"mounts": {"global": [{"volumeId": "gv1"}], "network": []}}})

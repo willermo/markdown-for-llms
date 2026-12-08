@@ -55,14 +55,15 @@ class ListTests(Base):
             'quality-now': (False, 'server_cap'), 'batch': (False, 'gpu_preset_not_enabled'),
             'local-gpu': (False, 'gpu_preset_not_enabled'), 'remote-gpu': (False, 'gpu_preset_not_enabled')})
         self.assertEqual((builtin['quality-now']['options']['gpu_preset'], builtin['batch']['options']['gpu_preset']),
-                         ('modal-base', 'runpod-serverless-volume-dc'))
+                         ('modal-base', 'runpod-serverless-global'))                       # MFL058
         self.assertIsNone(body['default'])
         gpus = {g['name']: g for g in body['gpu_presets']}
         self.assertEqual({n: (g['enabled'], g['available'], g['code']) for n, g in gpus.items()}, {
             'modal-base': (True, False, 'server_cap'),
-            'runpod-serverless-volume-dc': (False, False, 'gpu_preset_not_enabled'),
+            # MFL058: Montréal superseded by the restricted preset on a global volume, supported (not enabled here);
+            # the wide one designed (MFL056)
+            'runpod-serverless-volume-dc': (False, False, 'gpu_preset_superseded'),
             'runpod-serverless-volume-eu-se-1': (False, False, 'gpu_preset_superseded'),
-            # MFL056: the restricted preset on a global volume experimental (not enabled here), the wide one designed
             'runpod-serverless-global': (False, False, 'gpu_preset_not_enabled'),
             'runpod-serverless-global-wide': (False, False, 'gpu_preset_unverified'),
             'gpu-local': (False, False, 'gpu_preset_not_enabled'), 'gpu-remote': (False, False, 'gpu_preset_not_enabled')})

@@ -225,8 +225,10 @@ class TodayTests(unittest.TestCase):
         self.assertEqual(golden(pv.create_body("mdf-surya", "vol1", "CA-MTL-1")),
                          "64bb4b28b329dd6ba102f2a6c2b48b3b46685ab47597c705e63c2d6ca756a668")
         self.assertEqual(golden(pv.base_env()), "dfbfccc3790889fa486a4800069dcdba97f556724d1514bfd9a475fbef316120")
+        # MFL058: DEFAULT_LEVERS carries the cache of the global volume (4a4e4b48) in place of 6222ea36; the env of an
+        # endpoint (`base_env()` alone, above) does not change, so no pin of the endpoints does
         self.assertEqual(golden(pv.base_env("crash-after-first", True, pv.DEFAULT_LEVERS)),
-                         "d9671b8f6b23914c0303e91493e6b42a72000d092aafe5f9a67d5915a7e446e3")
+                         "1ba966e10ecb9c0633ea0b308fdd7d65d7393c52ca110923a23e0e7f1371097b")
         ep = {"id": "ep1", "image": pv.IMAGE, "entrypoint": pv.ENTRYPOINT, "env": pv.base_env(),
               "workers": pv.workers_block(0), "type": "LOAD_BALANCER",
               "scaling": {"type": "REQUEST_COUNT", "requestCount": 32}, "flashboot": "OFF", "ports": ["8000/http"],

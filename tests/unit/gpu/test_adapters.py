@@ -304,13 +304,13 @@ class DirectTests(unittest.TestCase):
         self.servers.write_text(json.dumps({"default": "local", "servers": {
             "local": {"kind": "gpu", "preset": "gpu-local", "socket": "/run/mdf/run/gpu/front.sock"},
             "remote": {"kind": "user", "preset": "gpu-remote", "url": "https://gpu.lan:23467"},
-            "rp": {"kind": "runpod", "preset": "runpod-serverless-volume-dc", "resource": "mdf-surya",
+            "rp": {"kind": "runpod", "preset": "runpod-serverless-global", "resource": "mdf-surya",
                    "url": "https://ep1.api.runpod.ai"}}}))
         self.env = self.root / ".env"
         self.env.write_text("GPU_SERVER_KEY=sk-remote-0123456789\nRUNPOD_API_KEY=%s\n" % KEY)
         self.env.chmod(0o600)
 
-    def settings(self, enabled="gpu-local,gpu-remote,runpod-serverless-volume-dc"):
+    def settings(self, enabled="gpu-local,gpu-remote,runpod-serverless-global"):
         return Settings(data_root=str(self.root / "data"), gpu_presets=enabled, servers=str(self.servers),
                         gpu_cap_usd_runpod="0", gpu_session_cap_usd="0")
 
@@ -325,17 +325,17 @@ class DirectTests(unittest.TestCase):
 
     def test_refusals(self):
         for name, settings, code in (
-                ("runpod-serverless-volume-dc", self.settings(), "server_cap"),
+                ("runpod-serverless-global", self.settings(), "server_cap"),
                 ("gpu-local", self.settings("gpu-remote"), "gpu_preset_not_enabled"),
                 ("nope", self.settings(), "gpu_preset_unknown")):
             with self.subTest(name=name):
                 with self.assertRaises(lifecycle.Refusal) as ctx:
                     adapters.direct(settings, name, str(self.env))
                 self.assertEqual(ctx.exception.code, code)
-        settings = Settings(data_root=str(self.root / "data"), gpu_presets="runpod-serverless-volume-dc",
+        settings = Settings(data_root=str(self.root / "data"), gpu_presets="runpod-serverless-global",
                             servers=str(self.servers), gpu_cap_usd_runpod="1", gpu_session_cap_usd="0.5")
         with self.assertRaises(lifecycle.Refusal) as ctx:
-            adapters.direct(settings, "runpod-serverless-volume-dc", str(self.env))
+            adapters.direct(settings, "runpod-serverless-global", str(self.env))
         self.assertEqual(ctx.exception.code, "route_option_unsupported")
         self.env.write_text("RUNPOD_API_KEY=%s\n" % KEY)
         self.env.chmod(0o600)

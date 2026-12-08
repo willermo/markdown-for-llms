@@ -44,7 +44,7 @@ class PresetsCliTests(unittest.TestCase):
                          (0, ['batch', 'datalab', 'local-fast', 'local-gpu', 'quality-now', 'remote-gpu']))
         code, (shown,) = self.mdf('presets', 'show', 'batch')
         self.assertEqual((shown['options']['gpu_preset'], shown['available'], shown['code']),
-                         ('runpod-serverless-volume-dc', False, 'gpu_preset_not_enabled'))
+                         ('runpod-serverless-global', False, 'gpu_preset_not_enabled'))         # MFL058
         code, (added,) = self.mdf('presets', 'add', 'scans', '--route', 'marker', '--ocr', 'force')
         self.assertEqual((code, added['options']['ocr'], added['builtin']), (0, 'force', False))
         code, (refused,) = self.mdf('presets', 'add', 'local-fast', '--route', 'marker')

@@ -26,7 +26,7 @@ RUNPOD_URL = "https://ep1.api.runpod.ai"
 MODAL_URL = "https://ws--mdf-surya-serve.modal.run"
 PDF = b'%PDF-1.4\nsynthetic contract input; not a valid conversion fixture\n'
 KEY = "rk-b4-synthetic-key/0123+456789=="
-JOBS = {"runpod": {"route": "marker-server", "server_mode": "balanced", "gpu_preset": "runpod-serverless-volume-dc",
+JOBS = {"runpod": {"route": "marker-server", "server_mode": "balanced", "gpu_preset": "runpod-serverless-global",
                    "transit_confirmed": True},
         "modal": {"route": "marker-server", "server_mode": "balanced", "gpu_preset": "modal-base",
                   "transit_confirmed": True}}
@@ -75,26 +75,36 @@ def wait_for(predicate, within=20.0, what="a condition"):
 
 
 GLOBAL = "runpod-serverless-global"
+NETWORK = "runpod-serverless-volume-dc"
 
 
-def global_table():
-    """MFL056: the presets with `runpod-serverless-global` experimental, for the twins of the guarantees (D.2): the
-    status that the commit of data after P2v writes; in the process of the tests only."""
+def network_table():
+    """MFL058 (D3): the presets with `runpod-serverless-volume-dc` supported, for the twins of the guarantees on the
+    profile of a network volume (`test_gpu_twins_network.py`): superseded in the versioned file since MFL058, never
+    enabled in the product; supported in the process of the tests only, so that the code of that profile stays
+    covered."""
     from markdown_for_llms.gpu import presets
     table = presets.check(json.loads(presets.PATH.read_text()))
-    table[GLOBAL] = dict(table[GLOBAL], status="experimental")
+    table[NETWORK] = dict(table[NETWORK], status="supported", superseded_by=None, reason=None)
     return table
 
 
-def global_profile(test, ledger_dir):
-    """The profile `runpod-global` of an instance: the presets of `global_table` in place of the versioned file (every
-    caller of `presets.load` in this process), and a valid receipt of the global volume in the ledger directory."""
+def network_profile(test):
+    """The profile `runpod-network` of an instance: the presets of `network_table` in place of the versioned file
+    (every caller of `presets.load` in this process; `worker_driver.py` does the same in its own)."""
     from unittest import mock
-    from markdown_for_llms.gpu import presets, providers
-    table = global_table()
+    from markdown_for_llms.gpu import presets
+    table = network_table()
     patcher = mock.patch.object(presets, "load", lambda path=None: table)
     patcher.start()
     test.addCleanup(patcher.stop)
+
+
+def global_profile(test, ledger_dir):
+    """The profile of the RunPod preset of the tests since MFL058 (`runpod`, also named `runpod-global`): a valid
+    receipt of the global volume in the ledger directory; the presets are those of the versioned file."""
+    from markdown_for_llms.gpu import presets, providers
+    table = presets.load()
     providers.write_receipt(Path(ledger_dir) / providers.RECEIPTS, table[GLOBAL], {
         "volume_id": "gv1", "volume_name": table[GLOBAL]["volume"]["name"], "manifest_sha256": providers.weights_sha256(),
         "caches": list(table[GLOBAL]["levers"]["compile_cache"]), "inventory_sha256": "e" * 64, "worker": "w0",
@@ -103,9 +113,10 @@ def global_profile(test, ledger_dir):
 
 
 class Instance:
-    """One instance of the product with the two GPU presets enabled. MFL056: with `GPU_PROFILE = "runpod-global"` on the
-    class of the test (a twin of D.2) the RunPod preset is `runpod-serverless-global`, the provider and its ledger stay
-    `runpod`."""
+    """One instance of the product with the two GPU presets enabled. MFL058 (D3): the RunPod preset is
+    `runpod-serverless-global` (the profile `runpod`, also named `runpod-global`), with a valid receipt of its volume;
+    with `GPU_PROFILE = "runpod-network"` on the class of the test (a twin of D.2) it is `runpod-serverless-volume-dc`,
+    supported in the process of the tests only (`network_table`). The provider and its ledger stay `runpod`."""
 
     def __init__(self, test, provider="runpod", session_cap="0.40", provider_caps=("3", "2"), servers_doc=None,
                  state=None, env=True, max_pages=50):
@@ -114,12 +125,15 @@ class Instance:
         test.addCleanup(shutil.rmtree, self.root, True)
         self.provider = provider
         self.profile = getattr(test, "GPU_PROFILE", "runpod") if provider == "runpod" else provider
-        rp_preset = GLOBAL if self.profile == "runpod-global" else JOBS["runpod"]["gpu_preset"]
+        rp_preset = NETWORK if self.profile == "runpod-network" else JOBS["runpod"]["gpu_preset"]
         self.preset_name = rp_preset if provider == "runpod" else JOBS[provider]["gpu_preset"]
         self.jobs = dict(JOBS, runpod=dict(JOBS["runpod"], gpu_preset=rp_preset))
         self.ledger_dir = self.root / "ledger"
         self.servers = self.root / "servers.json"
-        if self.profile == "runpod-global":
+        if self.profile == "runpod-network":
+            network_profile(test)
+            state = dict({"profile": "network"}, **(state or {}))
+        elif self.profile in ("runpod", "runpod-global"):
             global_profile(test, self.ledger_dir)
             state = dict({"profile": "global"}, **(state or {}))
         self.servers.write_text(json.dumps(servers_doc or {"default": "rp", "servers": {

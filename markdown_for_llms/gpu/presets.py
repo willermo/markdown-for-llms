@@ -20,7 +20,8 @@ A preset changes only by review of this file: data center, volume or GPU differe
 (D3 of MFL023). A `superseded` preset is read and listed, never enabled; a `designed` preset (MFL056) was never run
 live: it is listed and refused (`gpu_preset_unverified`); a `global` volume of a provider that has none (Modal) is
 refused (`gpu_volume_unsupported`); `supported` and `experimental` presets can be enabled. An `experimental` preset
-runs and is not measured yet (D5 of MFL056): the API, the CLI and the state of the routes show it.
+runs, and its measures, if any, have not made it `supported` (D5 of MFL056): the API, the CLI and the state of the
+routes show it.
 
 The providers `local` and `remote` (MFL051 B) are GPUs of the user: the `gpu` profile of compose on this machine, and
 the server of `make server-up` on another machine of the user. They cost nothing, so they have no rate, no volume, no

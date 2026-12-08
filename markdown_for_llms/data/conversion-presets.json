@@ -17,7 +17,7 @@
       "provisional": true,
       "label": "Batch (RunPod)",
       "description": "Pages and images only: Marker balanced with the inference of Surya on a GPU rented by the second on RunPod, one session for the whole queue; the GPU can be armed ahead. The page images leave this computer.",
-      "options": {"route": "marker-server", "server_mode": "balanced", "gpu_preset": "runpod-serverless-volume-dc", "ocr": "auto", "datalab_mode": null}
+      "options": {"route": "marker-server", "server_mode": "balanced", "gpu_preset": "runpod-serverless-global", "ocr": "auto", "datalab_mode": null}
     },
     "local-gpu": {
       "provisional": true,

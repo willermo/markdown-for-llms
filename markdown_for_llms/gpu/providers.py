@@ -204,8 +204,10 @@ def watchdog_bytes():
 # populate and these SHA-256 changed. `--skip-mm-profiling` (lever 7) gave no gain and is not among them. Since
 # MFL023 A3 the SHA-256 live in the GPU presets (`data/presets.json`, `levers.compile_cache`): a test keeps these
 # equal to those of the supported presets, written in the order of `watchdog.levers` (the values sorted).
+# MFL058: the RunPod archive is the one of the global volume (4a4e4b48, MFL056 P2b), since runpod-serverless-global
+# is the supported RunPod preset; 6222ea36 stays in the superseded runpod-serverless-volume-dc.
 DEFAULT_LEVERS = ("compile-cache:29012f5b05f56b51698c99f6d5f573d3511ae06191946be983554a8b35a55b2b,"   # Modal, A10
-                  "compile-cache:6222ea36b0e660ccbd89b25386a30aab3dbaec14231bd36e7aae4f3b9751e7f4,"   # RunPod, A5000
+                  "compile-cache:4a4e4b489b7c16c148646da1c80506c926b17326723def433a050bcbbafa8911,"   # RunPod, A5000
                   "compile-cache:cd31ce211155dae8d34230a9988f7fd82e855c54b94dc4e79607a7bc93608224")   # Modal, A10G
 NO_LEVERS = "none"                               # session.py run --levers none: an arm without levers
 # MFL045 c2 (plan r2 §4): the levers of an app of the snapshot (`*-snap`, `*-snap-fault`), exactly: `snapshot` and

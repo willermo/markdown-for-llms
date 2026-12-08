@@ -25,7 +25,7 @@ CONNECTS = []
 WATCH = [False]
 PDF = b'%PDF-1.4\nsynthetic contract input; not a valid conversion fixture\n'
 GPU = {"route": "marker-server", "server_mode": "balanced", "gpu_preset": "modal-base", "transit_confirmed": True}
-ENABLED = {"gpu_presets": "modal-base,runpod-serverless-volume-dc", "gpu_cap_usd_modal": "3", "gpu_cap_usd_runpod": "2",
+ENABLED = {"gpu_presets": "modal-base,runpod-serverless-global", "gpu_cap_usd_modal": "3", "gpu_cap_usd_runpod": "2",
            "gpu_session_cap_usd": "0.50"}
 
 
@@ -93,13 +93,14 @@ class TestTheRouteInTheProduct(Instance):
     def test_the_instance_decides_the_gpu_preset(self):
         cases = [(None, "modal-base", "gpu_preset_not_enabled"),
                  ({}, "modal-base", "gpu_preset_not_enabled"),
-                 ({"gpu_presets": "runpod-serverless-volume-dc"}, "modal-base", "gpu_preset_not_enabled"),
+                 ({"gpu_presets": "runpod-serverless-global"}, "modal-base", "gpu_preset_not_enabled"),
                  ({"gpu_presets": "modal-base"}, "modal-base", "server_cap"),                   # the caps at 0
                  (dict(ENABLED, gpu_cap_usd_modal="0"), "modal-base", "server_cap"),
-                 (dict(ENABLED, gpu_session_cap_usd="0"), "runpod-serverless-volume-dc", "server_cap"),
+                 (dict(ENABLED, gpu_session_cap_usd="0"), "runpod-serverless-global", "server_cap"),
                  (ENABLED, "runpod-serverless-volume-eu-se-1", "gpu_preset_superseded"),
                  (ENABLED, "no-such-preset", "gpu_preset_unknown"),
-                 (ENABLED, "modal-base", None), (ENABLED, "runpod-serverless-volume-dc", None)]
+                 (ENABLED, "runpod-serverless-volume-dc", "gpu_preset_superseded"),         # MFL058 (D3)
+                 (ENABLED, "modal-base", None), (ENABLED, "runpod-serverless-global", None)]
         for values, gpu, code in cases:
             with self.subTest(values=values, gpu=gpu):
                 settings = None if values is None else self.settings(**values)
@@ -165,28 +166,28 @@ class TestTheArchive(Instance):
         self.assertEqual(bare.status_code, 202, bare.text)                # the options without a preset name
 
 
-GLOBAL = "runpod-serverless-global"                       # experimental since the commit of data of MFL056 M6
+GLOBAL = "runpod-serverless-global"                       # supported since MFL058 (experimental from MFL056 M6)
 WIDE = "runpod-serverless-global-wide"                    # designed: never run live
-LISTED = dict(ENABLED, gpu_presets=ENABLED["gpu_presets"] + "," + GLOBAL)
+LISTED = ENABLED                                          # MFL058 (D3): the RunPod preset of the instance
+NOT_LISTED = dict(ENABLED, gpu_presets="modal-base")
 GLOBAL_GPU = dict(GPU, gpu_preset=GLOBAL)
 
 
 class TestTheGlobalPresetInTheProduct(Instance):
-    """SOL-DIFF-C5, the twins of MFL056 (D.2) on the preset on a global volume: the instance decides it as it decides the
-    presets of today, `experimental` only when listed, `designed` never; the API, the worker and a retry with the same
-    validation. Not twinned: `test_the_options_of_the_gpu_route` and `test_the_product_view_of_the_matrix` read no
-    preset (the syntax of a name, the matrix of the formats); the conversion presets of the instance (`quality-now`,
-    `batch`) name the presets of today until run 5 (H.4), so the twin of `test_the_api_with_the_presets_of_the_instance`
-    sends the options without a preset name."""
+    """SOL-DIFF-C5, the twins of MFL056 (D.2) on the preset on a global volume: the instance decides it only when
+    listed, `designed` never; the API, the worker and a retry with the same validation. MFL058 (D3): it is the
+    supported RunPod preset of the instance (`ENABLED`), so a case not listed uses `NOT_LISTED`, and Montréal,
+    superseded, is refused. The twin of `test_the_api_with_the_presets_of_the_instance` (`batch` runs on it since
+    MFL058) still sends the options without a preset name."""
 
     def test_the_instance_decides_the_global_preset(self):
-        cases = [(ENABLED, GLOBAL, "gpu_preset_not_enabled"),                       # experimental, not listed
+        cases = [(NOT_LISTED, GLOBAL, "gpu_preset_not_enabled"),                    # not listed
                  ({}, GLOBAL, "gpu_preset_not_enabled"),
                  (dict(LISTED, gpu_cap_usd_runpod="0"), GLOBAL, "server_cap"),
                  (dict(LISTED, gpu_session_cap_usd="0"), GLOBAL, "server_cap"),
                  (LISTED, WIDE, "gpu_preset_unverified"),                           # designed, never
-                 (ENABLED, WIDE, "gpu_preset_unverified"),
-                 (LISTED, GLOBAL, None), (LISTED, "runpod-serverless-volume-dc", None)]
+                 (NOT_LISTED, WIDE, "gpu_preset_unverified"),
+                 (LISTED, GLOBAL, None), (LISTED, "runpod-serverless-volume-dc", "gpu_preset_superseded")]
         for values, gpu, code in cases:
             with self.subTest(values=values, gpu=gpu):
                 settings = self.settings(**values)
@@ -195,7 +196,7 @@ class TestTheGlobalPresetInTheProduct(Instance):
         for listed in (WIDE, GLOBAL + "," + WIDE):
             with self.subTest(listed=listed):
                 with self.assertRaises(ConfigurationError) as caught:
-                    self.settings(**dict(ENABLED, gpu_presets=listed))
+                    self.settings(**dict(NOT_LISTED, gpu_presets=listed))
                 self.assertEqual(caught.exception.code, "gpu_preset_unverified")
 
     def test_the_request_of_the_worker(self):
@@ -203,7 +204,7 @@ class TestTheGlobalPresetInTheProduct(Instance):
         self.assertEqual(request, {"route": "marker-server", "ocr": "auto", "lang": None, "attempt": "att",
                                    "server": {"mode": "balanced", "transit_confirmed": True}})
         self.assertEqual(code_of(lambda: engine_request(json.dumps(GLOBAL_GPU), "att", "pdf",
-                                                        settings=self.settings(**ENABLED))), "gpu_preset_not_enabled")
+                                                        settings=self.settings(**NOT_LISTED))), "gpu_preset_not_enabled")
         self.assertEqual(code_of(lambda: engine_request(json.dumps(dict(GPU, gpu_preset=WIDE)), "att", "pdf",
                                                         settings=self.settings(**LISTED))), "gpu_preset_unverified")
 
@@ -220,7 +221,7 @@ class TestTheGlobalPresetInTheProduct(Instance):
         self.assertEqual(json.loads(service.storage.get(again["id"])["options"])["gpu_preset"], GLOBAL)
 
     def test_the_api_with_the_global_preset(self):
-        for values, status, code in ((LISTED, 202, None), (ENABLED, 409, "gpu_preset_not_enabled")):
+        for values, status, code in ((LISTED, 202, None), (NOT_LISTED, 409, "gpu_preset_not_enabled")):
             with self.subTest(listed=values is LISTED):
                 settings = self.settings(**values)
                 client = TestClient(create_app(settings), base_url=f"http://127.0.0.1:{settings.port}")

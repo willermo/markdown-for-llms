@@ -25,7 +25,7 @@ from markdown_for_llms.worker import Worker, take_gpu_keys
 IDENTITY_FIELDS = ("data_root", "host", "memory_mib", "upload_mib", "max_pages", "output_mib", "log_mib", "storage_mib",
                    "reserve_mib", "max_pixels", "max_dimension", "threads", "poll_seconds", "lease_seconds",
                    "grace_seconds", "process_limit", "bind_profile", "review_provider")
-GPU_VALUES = {"gpu_presets": "modal-base, runpod-serverless-volume-dc", "gpu_cap_usd_modal": "3",
+GPU_VALUES = {"gpu_presets": "modal-base, runpod-serverless-global", "gpu_cap_usd_modal": "3",
               "gpu_cap_usd_runpod": "2", "gpu_session_cap_usd": "0.50"}
 
 
@@ -66,9 +66,11 @@ class SettingsTests(Base):
 
     def test_the_presets_enabled(self):
         s = Settings(**dict(self.base, **GPU_VALUES))
-        self.assertEqual(s.gpu_presets, "modal-base,runpod-serverless-volume-dc")
-        self.assertEqual(s.gpu_presets_enabled(), ["modal-base", "runpod-serverless-volume-dc"])
+        self.assertEqual(s.gpu_presets, "modal-base,runpod-serverless-global")
+        self.assertEqual(s.gpu_presets_enabled(), ["modal-base", "runpod-serverless-global"])
         for value, code in (("runpod-serverless-volume-eu-se-1", "gpu_preset_superseded"),
+                            ("runpod-serverless-volume-dc", "gpu_preset_superseded"),               # MFL058 (D3)
+                            ("modal-base,runpod-serverless-volume-dc", "gpu_preset_superseded"),
                             ("secret-preset-name", "gpu_preset_unknown"), ("modal-base,modal-base", "gpu_preset_invalid"),
                             ("x" * 2000, "gpu_preset_invalid")):
             with self.subTest(value=value[:40]):
@@ -96,7 +98,7 @@ class SettingsTests(Base):
         public = Settings(**dict(self.base, **GPU_VALUES)).public()
         for name in ("data_root", "model_root", "servers", "gpu_ledger_dir"):
             self.assertNotIn(name, public)
-        self.assertEqual(public["gpu_presets"], "modal-base,runpod-serverless-volume-dc")
+        self.assertEqual(public["gpu_presets"], "modal-base,runpod-serverless-global")
         self.assertNotIn(str(self.tmp), json.dumps(public))
 
     def test_the_ledger_is_outside_the_archive(self):
@@ -121,7 +123,7 @@ class EnvFileTests(Base):
 
     def test_the_settings_never_read_a_key(self):
         path = self.env("# keys\nRUNPOD_API_KEY=rp-synthetic-0000\nexport MODAL_PROXY_TOKEN_SECRET='ws-synthetic'\n"
-                        "MDF_GPU_CAP_USD_RUNPOD=2\nexport MDF_GPU_PRESETS=runpod-serverless-volume-dc\n")
+                        "MDF_GPU_CAP_USD_RUNPOD=2\nexport MDF_GPU_PRESETS=runpod-serverless-global\n")
         seen = []
         import dotenv
         real = dotenv.dotenv_values
@@ -134,7 +136,7 @@ class EnvFileTests(Base):
             s = Settings.load(path, {"data_root": self.base["data_root"], "model_root": self.base["model_root"],
                                      "gpu_ledger_dir": self.base["gpu_ledger_dir"], "servers": self.base["servers"]},
                               environ={})
-        self.assertEqual((s.gpu_cap_usd_runpod, s.gpu_presets), ("2", "runpod-serverless-volume-dc"))
+        self.assertEqual((s.gpu_cap_usd_runpod, s.gpu_presets), ("2", "runpod-serverless-global"))
         self.assertEqual(len(seen), 1)
         self.assertNotIn("synthetic", seen[0])
         self.assertNotIn("RUNPOD_API_KEY", seen[0])
@@ -176,7 +178,7 @@ class EnvFileTests(Base):
     def test_the_keys_of_the_gpus_leave_the_environment_of_the_worker(self):
         conf = self.tmp / "servers.json"
         conf.write_text(json.dumps({"default": "rp", "servers": {
-            "rp": {"kind": "runpod", "preset": "runpod-serverless-volume-dc", "resource": "mdf-surya",
+            "rp": {"kind": "runpod", "preset": "runpod-serverless-global", "resource": "mdf-surya",
                    "url": "https://ep.api.runpod.ai", "key_env": ["TEAM_RUNPOD_API_KEY"]},
             "mine": {"kind": "user", "url": "https://gpu.example.org", "key_env": "MY_GPU_KEY"}}}))
         s = Settings(**dict(self.base, servers=str(conf)))

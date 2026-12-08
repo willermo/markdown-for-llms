@@ -16,7 +16,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gpu_harness import Instance, gpu_convert, wait_for  # noqa: E402
 
-PRESET = "runpod-serverless-volume-dc"
+PRESET = "runpod-serverless-global"
 
 
 def alive(pid):

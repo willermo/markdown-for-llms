@@ -60,7 +60,7 @@ class Base(unittest.TestCase):
         self.servers.write_text(json.dumps({"default": "local", "servers": {
             "local": {"kind": "gpu", "preset": "gpu-local", "socket": str(self.socket)},
             "remote": {"kind": "user", "preset": "gpu-remote", "url": "https://gpu.example.lan:23467"},
-            "rp": {"kind": "runpod", "preset": "runpod-serverless-volume-dc", "resource": "mdf-surya",
+            "rp": {"kind": "runpod", "preset": "runpod-serverless-global", "resource": "mdf-surya",
                    "url": "https://ep1.api.runpod.ai"}}}))
         self.env = self.root / ".env"
         self.env.write_text("GPU_SERVER_KEY=%s\nRUNPOD_API_KEY=rk-synthetic\n" % REMOTE_KEY)
@@ -71,7 +71,7 @@ class Base(unittest.TestCase):
 
     def settings(self, **values):
         return Settings(**dict({"data_root": str(self.root / "data"), "model_root": str(self.root / "models"),
-                                "gpu_presets": "gpu-local,gpu-remote,runpod-serverless-volume-dc",
+                                "gpu_presets": "gpu-local,gpu-remote,runpod-serverless-global",
                                 "servers": str(self.servers), "gpu_ledger_dir": str(self.ledger),
                                 "gpu_cap_usd_modal": "0", "gpu_cap_usd_runpod": "0", "gpu_session_cap_usd": "0"},
                                **values))
@@ -133,7 +133,7 @@ class OptionsTests(Base):
         s = self.settings()
         self.assertEqual(services.gpu_availability("gpu-local", s), {"available": True, "code": None})
         self.assertEqual(services.gpu_availability("gpu-remote", s), {"available": True, "code": None})
-        self.assertEqual(services.gpu_availability("runpod-serverless-volume-dc", s)["code"], "server_cap")
+        self.assertEqual(services.gpu_availability("runpod-serverless-global", s)["code"], "server_cap")
         self.assertEqual(services.gpu_availability("gpu-local", self.settings(gpu_presets="gpu-remote"))["code"],
                          "gpu_preset_not_enabled")
 
@@ -211,7 +211,7 @@ class ReadinessTests(Base):
             self.assertEqual((item["available"], item["code"], item["costs"], item["a_cents"], item["w_s"],
                               item["minimum_reserve_cents"], item["open_session"]), (True, None, False, None, None,
                                                                                     None, False))
-        self.assertEqual(gpu["presets"]["runpod-serverless-volume-dc"]["code"], "server_cap")
+        self.assertEqual(gpu["presets"]["runpod-serverless-global"]["code"], "server_cap")
         self.assertEqual(self.provider_calls(), [])
 
     def test_the_local_gpu_without_its_front(self):
@@ -234,7 +234,7 @@ class ReadinessTests(Base):
                          (False, "none", None, None, "available"))
         self.assertEqual((remote["transit"], remote["spend"], remote["provider"]),
                          ({"required": True, "what": "page_images"}, "none", "remote"))
-        rented = by["marker-server:runpod-serverless-volume-dc"]
+        rented = by["marker-server:runpod-serverless-global"]
         self.assertEqual((rented["transit"]["required"], rented["spend"], rented["state"]), (True, "capped", "disabled"))
 
     def test_the_readings_are_made_only_on_request(self):

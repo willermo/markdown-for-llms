@@ -66,7 +66,7 @@ def container_row(cid, start="Pending", app_id="ap-1", name="mdf-surya"):
 
 def token_row(token_id, name="mdf-surya-proxy", scoped=False):
     """A row of `modal workspace proxy-tokens list --json` of modal 1.6.3 (`cli/workspace.py`)."""
-    return {"name": name, "token_id": token_id, "created_at": "2026-11-19T17:16:00+01:00", "created_by": "willermo",
+    return {"name": name, "token_id": token_id, "created_at": "2026-11-19T17:16:00+01:00", "created_by": "example-workspace",
             "scoped": scoped}
 
 
@@ -226,7 +226,7 @@ class TestModalProvider(unittest.TestCase):
             return m, calls
 
         for err in ("Error No App with name 'mdf-surya' found in the 'main' environment.\n",
-                    "App is already stopped. (Stopped at 2026-11-19 15:43 by 'willermo').\n",
+                    "App is already stopped. (Stopped at 2026-11-19 15:43 by 'example-workspace').\n",
                     "╭─ Error ─╮\n│ No App with name 'mdf-surya' found in the 'main' environment. │\n╰─────╯\n"):
             with self.subTest(err=err[:30]):
                 m, calls = stop(1, err)
@@ -346,8 +346,9 @@ class TestModalProvider(unittest.TestCase):
 
 class TestProxyToken(unittest.TestCase):
     """c7.13: before the deploy, the proxy token of the env file must be among the proxy tokens of the
-    workspace (19/11: `modal workspace proxy-tokens list` gave `[]` in `willermo`, and the edge refused
-    every request of `probe-valid`). The id is compared in memory and never printed."""
+    workspace (19/11: `modal workspace proxy-tokens list` gave `[]` in the workspace of the account,
+    replaced here by the made-up name `example-workspace`, and the edge refused every request of
+    `probe-valid`). The id is compared in memory and never printed."""
 
     VOLUME_OK = (0, json.dumps([{"name": pv.VOLUME}]))
     OUT = "✓ Created web function serve.\n└── %s 🔑\n" % URL
