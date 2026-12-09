@@ -11,11 +11,32 @@
 #   docker_endpoint         sets mdf_socket and mdf_socket_gid from the endpoint of the Docker context in use;
 #                           fails with the reason when it is not a local socket
 #   docker_host_check       the requirements of the host: an ordinary user, Docker Engine 26 or newer (API 1.45),
-#                           cgroup v2, not rootless; fails with the reason
+#                           cgroup v2; fails with the reason. A normal daemon and a rootless one both pass (MFL060)
+#   docker_identity         MFL060: who the containers of the product are on the daemon in use, exported as
+#                           MDF_COMPOSE_UID, _GID, _DOCKER_SOCKET, _DOCKER_GID and _FAULT_USER (the user of the
+#                           service `no-group` of the tests). A normal daemon: the user of the host and the group of
+#                           the socket. A rootless one (the exact element "name=rootless" of its security options):
+#                           0:0, UID 0 of its user namespace, which is the user of the host, on a socket of that
+#                           user. The root of the host is refused before any call; a reading that is not certain
+#                           stops, with the reason, without a fallback
+#   docker_builder [GIVEN]  MFL060: prints the name of the capped builder of the Docker context in use, after creating
+#                           it or checking it: GIVEN (the BUILDER of `make` or of the scripts), else
+#                           mdf-bench-toolchain on the context `default`, else mdf-bench-toolchain-<context>. A builder
+#                           that builds on another daemon, or without the caps of toolchain.json, is refused with the
+#                           command that removes it; nothing is removed here
 #   compose_environment FILE   exports what compose.yaml interpolates: the name of the project (from the directory),
-#                           the identity of the user, the Docker socket and its group, the folders of the
-#                           archive and of the state, the port, and the settings of `make` and compose that
-#                           FILE gives (MDF_COMPOSE_*)
+#                           the identity of docker_identity, the folders of the archive and of the state, the port,
+#                           and the settings of `make` and compose that FILE gives (MDF_COMPOSE_*). Fails with the
+#                           reason: status 1 when the Docker daemon in use cannot be used (docker_identity), 2 when the
+#                           checkout is not valid, its directory or a setting (bin/mdf answers `invalid_setting`)
+#   archive_folders         MFL060, after compose_environment: makes the folders of the archive, of the state and of
+#                           state/config (mode 0700) when missing, and refuses a link, another type or another owner
+#   daemon_binding MODE [CONFIRM]   MFL060, after compose_environment: an archive and its state belong to one Docker
+#                           daemon, the one named by state/docker-daemon (its ID). MODE `check`: the daemon in use is
+#                           that one, or it stops; `up`: the same, and an archive not yet made (no identity.json) is
+#                           bound to the daemon in use; `bind` (`make bind-daemon`): with no container of the
+#                           project running, the binding is written, or moved from the daemon CONFIRM names. Every
+#                           reading that is not certain stops, with the reason and the way out
 #
 #   gpu_host_check          the GPUs of the user (MFL051 B): an amd64 daemon with the runtime of the NVIDIA
 #                           Container Toolkit; fails with the reason
@@ -100,17 +121,98 @@ docker_host_check() {
   fi
   mdf_info=$(docker info --format '{{.CgroupVersion}} {{.SecurityOptions}}')
   case "$mdf_info" in "2 "*) ;; *) echo "cgroup v2 is needed: this daemon reports cgroup ${mdf_info%% *}" >&2; return 1 ;; esac
-  case "$mdf_info" in *name=rootless*) echo "rootless Docker is not supported" >&2; return 1 ;; esac
+}
+
+docker_identity() {
+  # the root of the host, before any call: on a normal daemon it would give the containers the root of the host
+  [ "$(id -u)" != 0 ] || { echo "run as an ordinary user, not as root" >&2; return 1; }
+  docker_endpoint || return 1
+  mdf_options=$(docker info --format '{{json .SecurityOptions}}') \
+    || { echo "the security options of the Docker daemon cannot be read (docker info): stopped, without a fallback" >&2; return 1; }
+  # Refused here: no output, `null`, `<no value>`, an output that is not between the brackets of a list. The syntax
+  # of the JSON is not parsed: what is read below rests on the compact JSON the formatter of Docker writes
+  case "$mdf_options" in
+    \[*\]) ;;
+    *) echo "the security options of the Docker daemon are not a list: '$mdf_options'; stopped, without a fallback" >&2; return 1 ;;
+  esac
+  # rootless only with the exact element "name=rootless" (a JSON list: a quote inside an element is escaped, so an
+  # element starts after `[` or `,` and ends before `,` or `]`)
+  case "$mdf_options" in
+    *'["name=rootless"]'*|*'["name=rootless",'*|*',"name=rootless"]'*|*',"name=rootless",'*)
+      mdf_socket_uid=$(LC_ALL=C ls -lnL -- "$mdf_socket" | awk '{ print $3 }')
+      [ "$mdf_socket_uid" = "$(id -u)" ] || {
+        echo "the rootless Docker socket $mdf_socket belongs to another user (UID ${mdf_socket_uid:-unknown}), not to you" >&2
+        return 1; }
+      # UID 0 of the user namespace of the daemon is the user of the host; group 0 is its primary group
+      MDF_COMPOSE_UID=0; MDF_COMPOSE_GID=0; MDF_COMPOSE_DOCKER_GID=0; MDF_COMPOSE_FAULT_USER=65534:65534 ;;
+    *)
+      MDF_COMPOSE_UID=$(id -u); MDF_COMPOSE_GID=$(id -g); MDF_COMPOSE_DOCKER_GID=$mdf_socket_gid
+      MDF_COMPOSE_FAULT_USER=$MDF_COMPOSE_UID:$MDF_COMPOSE_GID ;;
+  esac
+  MDF_COMPOSE_DOCKER_SOCKET=$mdf_socket
+  export MDF_COMPOSE_UID MDF_COMPOSE_GID MDF_COMPOSE_DOCKER_SOCKET MDF_COMPOSE_DOCKER_GID MDF_COMPOSE_FAULT_USER
+}
+
+docker_builder() {
+  mdf_builder=${1:-}
+  if [ -n "$mdf_builder" ]; then
+    # a name of buildx, and never an option: checked before any call
+    mdf_clean=$(printf '%s' "$mdf_builder" | LC_ALL=C tr -cd 'A-Za-z0-9_.-')
+    case "$mdf_builder" in -*) mdf_clean= ;; esac
+    [ "$mdf_clean" = "$mdf_builder" ] || { echo "BUILDER: '$mdf_builder' is not a name of a builder ([A-Za-z0-9_.-], not starting with -)" >&2; return 1; }
+  fi
+  mdf_context=$(docker context show) || { echo "the Docker context in use cannot be read (docker context show)" >&2; return 1; }
+  docker_endpoint || return 1
+  if [ -z "$mdf_builder" ]; then
+    if [ "$mdf_context" = default ]; then
+      mdf_builder=mdf-bench-toolchain
+    else
+      mdf_builder=$(printf '%s' "$mdf_context" | LC_ALL=C tr -cd 'A-Za-z0-9_-')
+      [ -n "$mdf_builder" ] || { echo "the name of the Docker context '$mdf_context' gives no name of a builder: give one with BUILDER=" >&2; return 1; }
+      mdf_builder=mdf-bench-toolchain-$mdf_builder
+    fi
+  fi
+  # the caps recorded in toolchain.json (`builder`), from the checkout the command runs in
+  mdf_record=markdown_for_llms/engine/data/toolchain.json
+  mdf_buildkit=$(sed -n '/^ "builder": {$/,/^ }/ s/^  "image": "\(moby\/buildkit@sha256:[0-9a-f]\{64\}\)",\{0,1\}$/\1/p' \
+    "$mdf_record" 2> /dev/null)
+  mdf_memory=$(sed -n '/^ "builder": {$/,/^ }/ s/^  "memory": "\([0-9][0-9]*[kmg]\)",\{0,1\}$/\1/p' "$mdf_record" 2> /dev/null)
+  case "$mdf_buildkit$mdf_memory" in *"
+"*) mdf_buildkit= ;; esac
+  [ -n "$mdf_buildkit" ] && [ -n "$mdf_memory" ] \
+    || { echo "the builder of $mdf_record (image and memory) cannot be read here" >&2; return 1; }
+  if ! mdf_inspect=$(docker buildx inspect "$mdf_builder" 2> /dev/null); then
+    docker buildx create --name "$mdf_builder" --driver docker-container --driver-opt "image=$mdf_buildkit" \
+      --driver-opt "memory=$mdf_memory" --driver-opt "memory-swap=$mdf_memory" "$mdf_context" > /dev/null \
+      || { echo "the builder $mdf_builder cannot be created on the context $mdf_context" >&2; return 1; }
+    mdf_inspect=$(docker buildx inspect "$mdf_builder") \
+      || { echo "the builder $mdf_builder cannot be read after its creation" >&2; return 1; }
+  fi
+  # the driver, every node on the daemon in use (the name of the context or its socket) and on every node the caps
+  printf '%s\n' "$mdf_inspect" | awk -v ctx="$mdf_context" -v sock="unix://$mdf_socket" \
+      -v image="image=\"$mdf_buildkit\"" -v memory="memory=\"$mdf_memory\"" -v swap="memory-swap=\"$mdf_memory\"" '
+    function rest(line) { sub(/^[^:]*:[ \t]*/, "", line); sub(/[ \t]+$/, "", line); return line }
+    /^Driver:/ { driver = rest($0) }
+    /^Endpoint:/ { nodes++; if (rest($0) != ctx && rest($0) != sock) bad = 1 }
+    /^Driver Options:/ {
+      options++; found = 0
+      n = split(rest($0), field, /[ \t]+/)
+      for (i = 1; i <= n; i++) if (field[i] == image) found += 1; else if (field[i] == memory) found += 2; else if (field[i] == swap) found += 4
+      if (found != 7) bad = 1
+    }
+    END { exit !(driver == "docker-container" && nodes > 0 && options == nodes && !bad) }' || {
+    echo "the builder $mdf_builder builds on another daemon, or without its caps (driver docker-container, every node on the context $mdf_context or unix://$mdf_socket, image=$mdf_buildkit memory=$mdf_memory memory-swap=$mdf_memory):" >&2
+    echo "  remove it with \`docker buildx rm $mdf_builder\` (it is never removed here), or give another one with BUILDER=" >&2
+    return 1; }
+  printf '%s\n' "$mdf_builder"
 }
 
 compose_environment() {
-  docker_endpoint || return 1
+  docker_identity || return 1
   mdf_top=$(pwd -P)
   # the name compose derives from the directory, said here so that `make` names the same project and volumes
   COMPOSE_PROJECT_NAME=$(basename "$mdf_top" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-' | sed 's/^[_-]*//')
-  [ -n "$COMPOSE_PROJECT_NAME" ] || { echo "the name of this directory gives no name of a compose project" >&2; return 1; }
-  MDF_COMPOSE_UID=$(id -u); MDF_COMPOSE_GID=$(id -g)
-  MDF_COMPOSE_DOCKER_SOCKET=$mdf_socket; MDF_COMPOSE_DOCKER_GID=$mdf_socket_gid
+  [ -n "$COMPOSE_PROJECT_NAME" ] || { echo "the name of this directory gives no name of a compose project" >&2; return 2; }
   MDF_COMPOSE_ENV_FILE=$1
   case "$MDF_COMPOSE_ENV_FILE" in /*) ;; *) MDF_COMPOSE_ENV_FILE=$mdf_top/${MDF_COMPOSE_ENV_FILE#./} ;; esac
   for mdf_name in MDF_COMPOSE_DATA MDF_COMPOSE_STATE MDF_COMPOSE_MAX_CHILDREN MDF_COMPOSE_API_MEMORY \
@@ -125,13 +227,111 @@ compose_environment() {
   case "$MDF_COMPOSE_STATE" in /*) ;; *) MDF_COMPOSE_STATE=$mdf_top/${MDF_COMPOSE_STATE#./} ;; esac
   for mdf_name in MDF_PORT MDF_UPLOAD_MIB; do
     eval "mdf_given=\$$mdf_name"
-    case "$mdf_given" in ""|*[!0-9]*) echo "$mdf_name in the env file is not a number" >&2; return 1 ;; esac
+    case "$mdf_given" in ""|*[!0-9]*) echo "$mdf_name in the env file is not a number" >&2; return 2 ;; esac
   done
   # a multipart upload is larger than its file: the API applies the limit of the file, nginx a little more
   MDF_COMPOSE_BODY_MIB=$((MDF_UPLOAD_MIB + 8))
-  export MDF_COMPOSE_UID MDF_COMPOSE_GID MDF_COMPOSE_DOCKER_SOCKET MDF_COMPOSE_DOCKER_GID MDF_COMPOSE_ENV_FILE \
+  # the identity and the socket are exported by docker_identity
+  export MDF_COMPOSE_ENV_FILE \
     MDF_COMPOSE_DATA MDF_COMPOSE_STATE MDF_COMPOSE_MAX_CHILDREN MDF_COMPOSE_API_MEMORY MDF_COMPOSE_WORKER_MEMORY \
     MDF_COMPOSE_CLI_MEMORY MDF_COMPOSE_GPU_MEMORY MDF_PORT MDF_COMPOSE_BODY_MIB COMPOSE_PROJECT_NAME
+}
+
+archive_folders() {
+  for mdf_dir in "$MDF_COMPOSE_DATA" "$MDF_COMPOSE_STATE" "$MDF_COMPOSE_STATE/config"; do
+    [ -e "$mdf_dir" ] || [ -L "$mdf_dir" ] || (umask 077; mkdir -p "$mdf_dir") \
+      || { echo "$mdf_dir cannot be made" >&2; return 1; }
+    if [ -L "$mdf_dir" ] || [ ! -d "$mdf_dir" ] || [ ! -O "$mdf_dir" ]; then
+      echo "$mdf_dir is not a directory of yours (a link, a file, or of another user)" >&2; return 1; fi
+  done
+}
+
+daemon_id_valid() {   # ID: the ID Docker gives a daemon (`docker info`), one line of at most 128 characters
+  case "$1" in ""|[!A-Za-z0-9]*|*[!A-Za-z0-9:-]*) return 1 ;; esac
+  [ "${#1}" -le 128 ]
+}
+
+daemon_binding() {
+  mdf_mode=$1; mdf_confirm=${2:-}
+  case "$mdf_mode" in up|check|bind) ;; *) echo "daemon_binding: the mode is up, check or bind" >&2; return 1 ;; esac
+  mdf_id=$(docker info --format '{{.ID}}') \
+    || { echo "the ID of the Docker daemon in use cannot be read (docker info): stopped" >&2; return 1; }
+  daemon_id_valid "$mdf_id" \
+    || { echo "the ID of the Docker daemon in use is not an ID: '$mdf_id'; stopped" >&2; return 1; }
+  mdf_state=$MDF_COMPOSE_STATE; mdf_file=$MDF_COMPOSE_STATE/docker-daemon
+  if [ "$mdf_mode" = check ] && [ ! -e "$mdf_state" ] && [ ! -L "$mdf_state" ]; then
+    echo "there is no state at $mdf_state: \`make up\` makes it and binds a new archive to the Docker daemon in use" >&2
+    echo "  (an archive made before is bound, once, with \`make bind-daemon\` on its daemon)" >&2; return 1
+  fi
+  if [ -L "$mdf_state" ] || [ ! -d "$mdf_state" ] || [ ! -O "$mdf_state" ]; then
+    echo "the state $mdf_state is not a folder of your user (a link, a file, or of another user): stopped" >&2; return 1
+  fi
+  # the binding: a regular file of the user, with exactly one valid line id=; nothing else is compared
+  mdf_bound=
+  if [ -L "$mdf_file" ]; then
+    echo "$mdf_file is a link: the binding of the archive to its Docker daemon is a regular file; stopped" >&2; return 1
+  elif [ -e "$mdf_file" ]; then
+    [ -f "$mdf_file" ] || { echo "$mdf_file is not a regular file: stopped" >&2; return 1; }
+    # POSIX `ls -n`: mode, links, numeric owner. The name is not parsed.
+    mdf_owner=$(LC_ALL=C ls -lnd -- "$mdf_file" | awk '{ print $3 }')
+    [ "$mdf_owner" = "$(id -u)" ] || { echo "$mdf_file belongs to another user (UID ${mdf_owner:-unknown}): stopped" >&2; return 1; }
+    [ -r "$mdf_file" ] || { echo "$mdf_file cannot be read: stopped" >&2; return 1; }
+    mdf_bound=$(awk '/^id=/ { n++; v = substr($0, 4) } END { if (n != 1) exit 1; print v }' "$mdf_file") || mdf_bound=
+    daemon_id_valid "$mdf_bound" || {
+      echo "$mdf_file has not one valid line id=<the ID of a Docker daemon>: it was not written by make; stopped" >&2
+      echo "  (look at it: \`make bind-daemon\` writes it again only when it is valid, or when it is not there)" >&2; return 1; }
+  fi
+  if [ "$mdf_mode" = bind ]; then
+    for mdf_label in com.docker.compose.project mdf.project; do
+      mdf_up=$(docker ps -a -q --filter "label=$mdf_label=$COMPOSE_PROJECT_NAME" --filter status=running \
+          --filter status=restarting --filter status=paused) \
+        || { echo "bind-daemon: the containers of $COMPOSE_PROJECT_NAME on the Docker daemon in use cannot be listed: stopped (\`make down\` first, then again)" >&2; return 1; }
+      [ -z "$mdf_up" ] \
+        || { echo "bind-daemon: the product $COMPOSE_PROJECT_NAME is running on the Docker daemon in use: \`make down\` first" >&2; return 1; }
+    done
+  fi
+  if [ -n "$mdf_bound" ] && [ "$mdf_bound" = "$mdf_id" ]; then
+    [ "$mdf_mode" != bind ] || echo "bind-daemon: the archive and the state are already bound to this Docker daemon ($mdf_id)"
+    return 0
+  fi
+  mdf_context=$(docker context show 2> /dev/null | LC_ALL=C tr -cd 'A-Za-z0-9_.:/@+-') || mdf_context=
+  if [ -n "$mdf_bound" ] && { [ "$mdf_mode" != bind ] || [ "$mdf_confirm" != "$mdf_bound" ]; }; then
+    # what the file says of the other daemon is shown, made harmless; only its ID was compared
+    mdf_bound_context=$(sed -n 's/^context=//p' "$mdf_file" | head -n 1 | LC_ALL=C tr -cd 'A-Za-z0-9_.:/@+-')
+    mdf_bound_endpoint=$(sed -n 's/^endpoint=//p' "$mdf_file" | head -n 1 | LC_ALL=C tr -cd 'A-Za-z0-9_.:/@+-')
+    : "${mdf_bound_context:=<the context of that daemon>}"
+    echo "the archive $MDF_COMPOSE_DATA and the state $mdf_state are bound to the Docker daemon $mdf_bound" >&2
+    echo "  (context $mdf_bound_context, ${mdf_bound_endpoint:-endpoint not recorded}), not to the one in use, $mdf_id (context ${mdf_context:-unknown}, unix://$mdf_socket). Either:" >&2
+    echo "  - run the command on that daemon: DOCKER_CONTEXT=$mdf_bound_context make ...;" >&2
+    echo "  - or move them to the daemon in use, once: DOCKER_CONTEXT=$mdf_bound_context make down, then make bind-daemon CONFIRM=$mdf_bound" >&2
+    return 1
+  fi
+  if [ -z "$mdf_bound" ]; then
+    case "$mdf_mode" in
+      check)
+        echo "the archive $MDF_COMPOSE_DATA and the state $mdf_state are not bound to a Docker daemon (no $mdf_file):" >&2
+        echo "  \`make up\` binds a new archive; one made before is bound, once, with \`make bind-daemon\` on its daemon" >&2
+        return 1 ;;
+      up)
+        if [ -e "$MDF_COMPOSE_DATA/identity.json" ] || [ -L "$MDF_COMPOSE_DATA/identity.json" ]; then
+          echo "the archive $MDF_COMPOSE_DATA was made before it was bound to a Docker daemon: it is never bound in silence." >&2
+          echo "  On the daemon it belongs to (DOCKER_CONTEXT=<its context>), with the product stopped: make bind-daemon" >&2
+          return 1
+        fi ;;
+    esac
+  fi
+  # written whole or not at all: a file of the user in state/, renamed over the binding
+  mdf_tmp=$(umask 077; mktemp "$mdf_state/.docker-daemon.XXXXXX") \
+    || { echo "the binding cannot be written in $mdf_state" >&2; return 1; }
+  if { printf '%s\n' '# The Docker daemon of this archive and state: `make bind-daemon` moves them to another one.'
+       printf 'id=%s\ncontext=%s\nendpoint=unix://%s\nbound=%s\n' "$mdf_id" "${mdf_context:-unknown}" \
+         "$(printf '%s' "$mdf_socket" | LC_ALL=C tr -d '\000-\037')" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; } > "$mdf_tmp" \
+      && chmod 600 "$mdf_tmp" && mv -f "$mdf_tmp" "$mdf_file"; then
+    case "$mdf_mode" in bind) mdf_said=bind-daemon ;; *) mdf_said=$mdf_mode ;; esac
+    echo "$mdf_said: the archive and the state are bound to the Docker daemon $mdf_id (context ${mdf_context:-unknown})"
+  else
+    rm -f "$mdf_tmp"; echo "the binding cannot be written in $mdf_state" >&2; return 1
+  fi
 }
 
 gpu_host_check() {

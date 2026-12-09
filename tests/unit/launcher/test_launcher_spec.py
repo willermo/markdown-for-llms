@@ -245,6 +245,16 @@ class TestTransport(Refusals):
         self.assertEqual(self.fake.calls, [])
         self.assertTrue(self.launcher.answer(data, support.UID)[0]["ok"])
 
+    def test_peer_0_only_for_a_launcher_that_is_0_of_a_rootless_daemon(self):
+        """MFL060: on a rootless daemon the services are UID 0 of its namespace, the launcher with them."""
+        sut, fake, _ = support.make(uid=0, gid=0, daemon=dict(support.DAEMON, rootless=True))
+        data = json.dumps(support.request()).encode()
+        for uid in (support.UID, 65534):
+            answer, _ = sut.answer(data, uid)
+            self.assertEqual((answer["ok"], answer["detail"]), (False, "peer of another user"))
+        self.assertEqual(fake.calls, [])
+        self.assertTrue(sut.answer(data, 0)[0]["ok"])
+
     def test_a_request_over_64_kib_is_refused(self):
         request = support.request("tool", "toolchain", argv=["qpdf", "x" * containers.REQUEST_LIMIT])
         answer, _ = self.launcher.answer(json.dumps(request).encode(), support.UID)
@@ -541,11 +551,11 @@ class TestHello(unittest.TestCase):
 class TestBodyInvariants(unittest.TestCase):
     """`check_body`: what holds whatever a table says (a wrong table is a refusal, not a container)."""
 
-    def parts(self, request):
+    def parts(self, request, **over):
         kind, name, prefix, image, argv, variables, limits = launcher.check_request(request)
         user = launcher.check_command(kind, image, argv)
         mounts = launcher.mounts_of(kind, name, prefix, image)
-        cfg = support.config()
+        cfg = support.config(**over)
         cfg.images["toolchain"] = {"id": support.toolchain_id(), "architecture": "amd64", "inspect": {}}
         body = launcher.body_of(cfg, kind, name, prefix, image, argv, variables, limits, user, mounts, 1.0)
         return body, kind, name, prefix, user, mounts, cfg
@@ -565,6 +575,28 @@ class TestBodyInvariants(unittest.TestCase):
                 self.parts(support.request("light"))
                 body, kind, name, prefix, user, mounts, cfg = self.parts(support.request("light"))
                 launcher.check_body(body, kind, name, prefix, user, mounts, cfg)
+
+    def test_uid_0_on_a_rootless_daemon_only_as_0_0_of_its_namespace(self):
+        """MFL060, E-8: `0:0` alone, with a daemon that said it is rootless and a launcher that is 0:0 itself."""
+        rootless = dict(uid=0, gid=0, daemon=dict(support.DAEMON, rootless=True))
+        for request in (support.request("light"), support.request("tool", "toolchain"), support.request("manifest", "toolchain"),
+                        support.request("manifest", "toolchain", argv=containers.MANIFEST_REGENERATE)):
+            body, kind, name, prefix, user, mounts, cfg = self.parts(request, **rootless)
+            self.assertEqual(body["User"], "0:0")
+            launcher.check_body(body, kind, name, prefix, user, mounts, cfg)
+            for value in ("0", "root", "0:1000", "", "root:root", "0:0:0"):
+                with self.subTest(kind=kind, user=value), self.assertRaises(launcher.Refusal) as refused:
+                    launcher.check_body(dict(body, User=value), kind, name, prefix, user, mounts, cfg)
+                self.assertIn("UID 0", refused.exception.detail)
+        # 0:0 is not enough when one of the attestations is missing
+        body, kind, name, prefix, user, mounts, _ = self.parts(support.request("light"), **rootless)
+        for over in (dict(uid=1000, gid=1000, daemon=dict(support.DAEMON, rootless=True)),
+                     dict(uid=0, gid=1000, daemon=dict(support.DAEMON, rootless=True)),
+                     dict(uid=0, gid=0, daemon=support.DAEMON),
+                     dict(uid=0, gid=0, daemon=dict(support.DAEMON, rootless="yes")),
+                     dict(uid=0, gid=0, daemon={k: v for k, v in support.DAEMON.items() if k != "rootless"})):
+            with self.subTest(over=over), self.assertRaises(launcher.Refusal):
+                launcher.check_body(body, kind, name, prefix, user, mounts, support.config(**over))
 
     def test_a_writable_volume_for_manifest(self):
         body, kind, name, prefix, user, mounts, cfg = self.parts(support.request("manifest", "toolchain"))

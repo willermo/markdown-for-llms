@@ -1032,7 +1032,10 @@ class Worker:
             report = json.loads((receipt['dir'] / 'probe.json').read_bytes())
         except (OSError, ValueError):
             return ["probe: no report"]
-        failed = selfprobe.verdict(report, uid=os.getuid(), payload_sha256=mine["payload_sha256"])
+        # UID 0 passes only on a rootless daemon, as the launcher said of the daemon (MFL060), never the environment
+        docker = hello.get("docker")
+        failed = selfprobe.verdict(report, uid=os.getuid(), payload_sha256=mine["payload_sha256"],
+                                   rootless=isinstance(docker, dict) and docker.get("rootless") is True)
         if not failed:
             self.launcher_instance = hello.get("instance")      # only a probe that passed is not repeated
         return failed

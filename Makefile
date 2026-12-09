@@ -1,22 +1,29 @@
 # markdown-for-llms in containers (MFL051): the product (`make up`), its images, the suite and the full check in
 # containers, and the tests of the components against a real Docker daemon.
 #
-# Requirements: git, make and Docker Engine 26 or newer (cgroup v2, not rootless) with the buildx and compose
-# plugins, reachable by your user through a local socket. Nothing here needs a Python of the host.
+# Requirements: git, make and Docker Engine 26 or newer (cgroup v2), normal or rootless (MFL060), with the buildx and
+# compose plugins, reachable by your user through a local socket. Nothing here needs a Python of the host.
 #
 # The product: `cp .env.example .env`, edit it, `make up`. The archive is ./data and the state ./state
 # (MDF_COMPOSE_DATA, MDF_COMPOSE_STATE in `.env`); `make down` stops everything and keeps both, with the weights.
 .DEFAULT_GOAL := help
 SHELL := /bin/sh
+# this Makefile, one argument even on a path with spaces (`make help`)
+THIS_MAKEFILE := $(strip $(MAKEFILE_LIST))
 
-# The images are built by the capped builder of the toolchain image, with the options recorded in
-# markdown_for_llms/engine/data/toolchain.json (`builder`); tests/unit/test_dockerignore.py keeps them equal.
+# The images are built by the capped builder of the Docker context in use, with the options recorded in
+# markdown_for_llms/engine/data/toolchain.json (`builder`; tests/unit/test_dockerignore.py keeps BUILDKIT and
+# BUILDER_MEMORY equal to them): `docker_builder` of scripts/env-preflight.sh creates or checks it, named
+# mdf-bench-toolchain on the context `default` and mdf-bench-toolchain-<context> on another (MFL060). A BUILDER given
+# in the environment or on the command line wins, and is passed on to the scripts and to `make` again as it was given.
+BUILDER_GIVEN := $(if $(filter command line environment,$(origin BUILDER)),$(BUILDER))
 BUILDER := mdf-bench-toolchain
 BUILDKIT := moby/buildkit@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
 BUILDER_MEMORY := 6g
 IMAGE := mdf-app
 DOCKERFILE := docker/app/Dockerfile
-BUILD := docker buildx build --builder $(BUILDER) --load --provenance=false --sbom=false -f $(DOCKERFILE)
+# `mdf_builder` is set by the recipe, in an assignment of its own: `mdf_builder=$$(docker_builder "$(BUILDER_GIVEN)");`
+BUILD := docker buildx build --builder "$$mdf_builder" --load --provenance=false --sbom=false -f $(DOCKERFILE)
 # One memory cap for the container that runs the component tests (the children have the caps of their requests).
 TEST_MEMORY ?= 4g
 # `make test TESTS="..."` and `make test-components TESTS="..."`: a pytest selection in place of the default
@@ -29,6 +36,8 @@ COMPOSE := docker compose --env-file /dev/null
 TOOLS := $(COMPOSE) --profile tools
 # every recipe of the product starts here: the functions of the preflight and what compose.yaml interpolates
 PRODUCT = set -eu; . scripts/env-preflight.sh; compose_environment "$(ENV)"
+# every recipe that mounts the archive or the state: on the Docker daemon the archive is bound to (MFL060)
+BOUND = $(PRODUCT); daemon_binding check
 # The `config` step as a gate, before any service is started or created again: it validates the env file and
 # compares its settings with the identity of the archive. A service refused by its archive would leave with 1 and
 # compose would start it again for ever; here the command stops instead, with the reason and the way out. When it
@@ -50,35 +59,38 @@ BIN ?= $(HOME)/.local/bin
 UP_WAIT ?= 180
 
 .PHONY: help builder images test check test-components up down restart rebuild status logs prepare install-cli bench clean clean-archive \
-	gpu-prepare gpu-up gpu-down server-prepare server-up server-down runpod runpod-session run-tool run-tool-tests
+	gpu-prepare gpu-up gpu-down server-prepare server-up server-down runpod runpod-session run-tool run-tool-tests bind-daemon
 
 help: ## list the commands
-	@awk -F':.*## ' '/^[a-z][a-z-]*:.*## / { printf "  make %-16s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+	@awk -F':.*## ' '/^[a-z][a-z-]*:.*## / { printf "  make %-16s %s\n", $$1, $$2 }' "$(THIS_MAKEFILE)"
 
 builder:
-	@docker buildx inspect $(BUILDER) > /dev/null 2>&1 || docker buildx create --name $(BUILDER) \
-	  --driver docker-container --driver-opt image=$(BUILDKIT) --driver-opt memory=$(BUILDER_MEMORY) \
-	  --driver-opt memory-swap=$(BUILDER_MEMORY)
+	@set -eu; . scripts/env-preflight.sh; mdf_builder=$$(docker_builder "$(BUILDER_GIVEN)"); echo "builder: $$mdf_builder"
 
 images: builder ## build the images mdf-app:engine and mdf-app:dev from this working copy (the first build downloads 2-3 GB)
-	$(BUILD) --target engine -t $(IMAGE):engine$(SUFFIX) .
+	@set -eu; . scripts/env-preflight.sh; \
+	mdf_builder=$$(docker_builder "$(BUILDER_GIVEN)"); \
+	$(BUILD) --target engine -t $(IMAGE):engine$(SUFFIX) .; \
 	$(BUILD) --target dev -t $(IMAGE):dev$(SUFFIX) .
 
 # --- the product ------------------------------------------------------------------------------------------
 # `make up`, in order, each step skipping what is already done and verified:
 #   1. preflight: the host (an ordinary user, Docker Engine 26+, cgroup v2, a local socket), the env file on its
 #      original path (a link, another type or another owner stop here; another mode becomes 0600, and it is said),
-#      the folders of the archive and of the state, made by the user;
-#   2. the images `engine` and `api`, built from this working copy with the capped builder (layers from the cache);
-#   3. the access to the Docker socket with the identity the launcher will have (the user, the group of the
-#      socket): refused here, with the reason, in place of a launcher that restarts forever;
+#      the folders of the archive and of the state, made by the user, and the Docker daemon they are bound to
+#      (state/docker-daemon: a new archive is bound to the daemon in use, one made before by `make bind-daemon`);
+#   2. the images `engine` and `api`, built from this working copy with the capped builder of the Docker context in
+#      use (layers from the cache);
+#   3. the access to the Docker socket with the identity the launcher will have (`docker_identity`: the user and the
+#      group of the socket, or 0:0 of a rootless daemon): refused here, with the reason, in place of a launcher that
+#      restarts forever;
 #   4. `init` and `config`: an env file the services or the archive would refuse stops here, with the reason,
 #      before anything is started;
 #   5. `make prepare`: the toolchain image and the weights of the Marker route;
 #   6. the services; the first heartbeat of the worker is awaited through nginx, the only door, and the URL is
 #      printed. A service that Docker had to start again in the meantime (it leaves with an error: the restart
 #      policy starts it again for ever) is named, with the last error line of its log, also when the wait ends well.
-up: builder ## start the product: preflight, images, toolchain and weights, then the services on 127.0.0.1 (the first run downloads 2-3 GB)
+up: ## start the product: preflight, images, toolchain and weights, then the services on 127.0.0.1 (the first run downloads 2-3 GB)
 	@set -eu; . scripts/env-preflight.sh; \
 	docker_host_check || { echo "up: stopped at the preflight of the host" >&2; exit 1; }; \
 	case "$$(env_state "$(ENV)")" in \
@@ -90,12 +102,10 @@ up: builder ## start the product: preflight, images, toolchain and weights, then
 	  owner) echo "up: $(ENV) belongs to another user" >&2; exit 1 ;; \
 	esac; \
 	compose_environment "$(ENV)"; \
-	for dir in "$$MDF_COMPOSE_DATA" "$$MDF_COMPOSE_STATE" "$$MDF_COMPOSE_STATE/config"; do \
-	  [ -e "$$dir" ] || (umask 077; mkdir -p "$$dir"); \
-	  if [ -L "$$dir" ] || [ ! -d "$$dir" ] || [ ! -O "$$dir" ]; then \
-	    echo "up: $$dir is not a directory of yours (a link, a file, or of another user)" >&2; exit 1; fi; \
-	done; \
+	archive_folders || { echo "up: stopped at the folders of the archive and of the state" >&2; exit 1; }; \
+	daemon_binding up || { echo "up: stopped at the Docker daemon of the archive" >&2; exit 1; }; \
 	echo "== images"; \
+	mdf_builder=$$(docker_builder "$(BUILDER_GIVEN)"); \
 	$(BUILD) --target engine -t $(IMAGE):engine .; \
 	$(BUILD) --target api -t $(IMAGE):api .; \
 	echo "== access to Docker as the launcher"; \
@@ -104,7 +114,7 @@ up: builder ## start the product: preflight, images, toolchain and weights, then
 	  || { echo "up: the launcher would not reach the Docker socket $$MDF_COMPOSE_DOCKER_SOCKET (group $$MDF_COMPOSE_DOCKER_GID) as your user; nothing was started" >&2; exit 1; }; \
 	echo "== settings"; \
 	refused=$$($(GATE) 2> /dev/null) || { echo "$$refused" >&2; echo "up: the env file is refused (above): nothing was started" >&2; exit 1; }; \
-	$(MAKE) --no-print-directory prepare ENV="$(ENV)" PREPARE="$(PREPARE)" CPU_SERVER="$(CPU_SERVER)"; \
+	$(MAKE) --no-print-directory prepare ENV="$(ENV)" PREPARE="$(PREPARE)" CPU_SERVER="$(CPU_SERVER)" BUILDER="$(BUILDER_GIVEN)"; \
 	echo "== services"; \
 	$(COMPOSE) up -d --no-build --remove-orphans; \
 	url="http://127.0.0.1:$$MDF_PORT"; waited=0; \
@@ -119,10 +129,10 @@ up: builder ## start the product: preflight, images, toolchain and weights, then
 	echo "up: ready at $$url (archive $$MDF_COMPOSE_DATA)"; \
 	$(MAKE) --no-print-directory status ENV="$(ENV)"
 
-prepare: builder ## the toolchain image and the weights of the Marker route (PREPARE=--no-cache builds again; CPU_SERVER=1 adds the local CPU server, 1.4 GB)
-	@$(PRODUCT); \
+prepare: ## the toolchain image and the weights of the Marker route (PREPARE=--no-cache builds again; CPU_SERVER=1 adds the local CPU server, 1.4 GB)
+	@$(BOUND); \
 	echo "== toolchain image"; \
-	scripts/prepare-toolchain.sh "$(ENV)" $(PREPARE); \
+	BUILDER="$(BUILDER_GIVEN)" scripts/prepare-toolchain.sh "$(ENV)" $(PREPARE); \
 	echo "== weights of the Marker route"; \
 	$(TOOLS) run --rm -T --no-deps cli mdf prepare --weights; \
 	if [ -n "$(CPU_SERVER)" ]; then echo "== local CPU server"; $(TOOLS) run --rm -T --no-deps cli mdf prepare --cpu-server; fi
@@ -131,7 +141,7 @@ prepare: builder ## the toolchain image and the weights of the Marker route (PRE
 # and nothing is downloaded; the env file is looked at again, and one that is not safe stops only the routes
 # with a key (the worker says which), not the start.
 restart: ## create the services again (after a change of .env); no build, no download
-	@$(PRODUCT); \
+	@$(BOUND); \
 	case "$$(env_state "$(ENV)")" in \
 	  ok) ;; \
 	  mode) echo "restart: $(ENV) is not 0600: the routes with a key will not work (\`make up\` gives it its mode)" ;; \
@@ -147,14 +157,15 @@ down: ## stop the product, the local GPU with it; the archive, the state and the
 	docker ps -a -q --filter "label=mdf.project=$$COMPOSE_PROJECT_NAME" | while read -r child; do \
 	  docker container rm -f "$$child" > /dev/null 2>&1 || true; done
 
-rebuild: builder ## build the images again without the cache of the layers, then `make up`
-	@set -eu; \
+rebuild: ## build the images again without the cache of the layers, then `make up`
+	@$(BOUND); \
+	mdf_builder=$$(docker_builder "$(BUILDER_GIVEN)"); \
 	$(BUILD) --no-cache --target engine -t $(IMAGE):engine .; \
 	$(BUILD) --target api -t $(IMAGE):api .; \
-	$(MAKE) --no-print-directory up ENV="$(ENV)"
+	$(MAKE) --no-print-directory up ENV="$(ENV)" BUILDER="$(BUILDER_GIVEN)"
 
 status: ## the services, the state of every route (what is missing, and where to write it) and a service that keeps restarting
-	@$(PRODUCT); \
+	@$(BOUND); \
 	$(COMPOSE) ps --format 'table {{.Service}}\t{{.State}}\t{{.Status}}'; \
 	if $(COMPOSE) exec -T nginx wget -q -O /dev/null --header "Host: 127.0.0.1:$$MDF_PORT" http://127.0.0.1:8080/health 2> /dev/null; then \
 	  echo "http://127.0.0.1:$$MDF_PORT answers"; \
@@ -173,7 +184,7 @@ logs: ## the logs of the services (SERVICE=worker for one, FOLLOW=1 to follow)
 # runs are in the state folder, under bench/. Nothing is downloaded by `run`: the sources come from
 # `make bench BENCH="fetch --level quick"`, once.
 bench: ## run the bench of the local routes in a container (BENCH="..." gives other arguments to `mdf bench`)
-	@$(PRODUCT); \
+	@$(BOUND); \
 	[ -n "$$($(TOOLS) ps --status running -q launcher 2> /dev/null)" ] \
 	  || { echo "bench: the product is not running: run make up" >&2; exit 1; }; \
 	$(TOOLS) run --rm -T --no-deps bench mdf bench $(BENCH)
@@ -184,7 +195,7 @@ bench: ## run the bench of the local routes in a container (BENCH="..." gives ot
 ARGS ?=
 DIR ?=
 TOOL ?=
-DRIVERS_READY = set -eu; . scripts/env-preflight.sh; gpu_env_ready "$(ENV)"; compose_environment "$(ENV)"; gpu_drivers_ready
+DRIVERS_READY = set -eu; . scripts/env-preflight.sh; gpu_env_ready "$(ENV)"; compose_environment "$(ENV)"; daemon_binding check; gpu_drivers_ready
 runpod: ## RunPod endpoints and volumes of the GPU presets, after make up (ARGS="create --preset NAME --name N --dry-run")
 	@$(DRIVERS_READY); \
 	drivers_run drivers python -I -B -m markdown_for_llms.gpu.driver_entry runpod \
@@ -203,10 +214,10 @@ run-tool: ## a tool of a run under temp/, in a container, after make up (DIR=tem
 
 # The tests of the tools of a run: no env file, no compose, no network, no key; the image `engine` of `make up`.
 run-tool-tests: ## the tests of the tools of a run under temp/, without network and keys (DIR=temp/<run>)
-	@set -eu; . scripts/env-preflight.sh; run_tool_dirs "$(DIR)" tests; \
+	@set -eu; . scripts/env-preflight.sh; run_tool_dirs "$(DIR)" tests; docker_identity; \
 	docker image inspect $(IMAGE):engine > /dev/null 2>&1 || { echo "run-tool-tests: no image $(IMAGE):engine: run make up" >&2; exit 1; }; \
 	mkdir -p "$(DIR)/checks"; out="$(DIR)/checks/run-tool-tests-$$(date -u +%Y%m%dT%H%M%SZ).txt"; code=0; \
-	docker run --rm --network none --read-only --tmpfs /tmp --user "$$(id -u):$$(id -g)" --memory 1g --memory-swap 1g \
+	docker run --rm --network none --read-only --tmpfs /tmp --user "$$MDF_COMPOSE_UID:$$MDF_COMPOSE_GID" --memory 1g --memory-swap 1g \
 	  --pids-limit 256 --cap-drop ALL --security-opt no-new-privileges --label mdf.project=markdown-for-llms \
 	  -v "$$mdf_tool_dir:/run/mdf/tool:ro" $(IMAGE):engine python -I -B /run/mdf/tool/tests/run.py > "$$out" 2>&1 || code=$$?; \
 	cat "$$out"; echo "run-tool-tests: $$out, exit $$code"; exit $$code
@@ -230,7 +241,7 @@ clean: ## remove the containers, the networks and the work volumes of the produc
 # The archive is the documents of the user: it goes only by its own identifier, read from the archive itself,
 # and only with the product stopped.
 clean-archive: ## delete the archive (CONFIRM=<id of the archive>, with the product stopped); the state and the weights stay
-	@$(PRODUCT); \
+	@$(BOUND); \
 	identity="$$MDF_COMPOSE_DATA/identity.json"; \
 	[ -f "$$identity" ] && [ ! -L "$$MDF_COMPOSE_DATA" ] || { echo "clean-archive: no archive at $$MDF_COMPOSE_DATA" >&2; exit 1; }; \
 	id=$$(sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{32\}\)".*/\1/p' "$$identity" | head -n 1); \
@@ -241,6 +252,14 @@ clean-archive: ## delete the archive (CONFIRM=<id of the archive>, with the prod
 	if [ -n "$$($(TOOLS) ps -q)" ]; then echo "clean-archive: the product is running: \`make down\` first" >&2; exit 1; fi; \
 	rm -rf -- "$$MDF_COMPOSE_DATA"; \
 	echo "clean-archive: removed $$MDF_COMPOSE_DATA"
+
+# An archive and its state belong to one Docker daemon (MFL060): state/docker-daemon names it, and every command that
+# mounts them stops on another daemon. `make up` binds a new archive to the daemon in use; this binds one made before,
+# or moves one to the daemon in use, once, with the product stopped on both (`DOCKER_CONTEXT=<the other one> make down`
+# first): with the ID bound now as CONFIRM when it moves.
+bind-daemon: ## bind the archive and the state to the Docker daemon in use, with the product stopped (CONFIRM=<the ID bound now>)
+	@set -eu; . scripts/env-preflight.sh; gpu_env_ready "$(ENV)"; compose_environment "$(ENV)"; archive_folders; \
+	daemon_binding bind "$(CONFIRM)"
 
 # --- the GPUs of the user (MFL051 B): designed and tested with fake servers only --------------------------------
 # The local GPU is the profile `gpu` of compose.yaml, next to the product: `make gpu-prepare` once (the vLLM image,
@@ -253,13 +272,13 @@ GPU := $(COMPOSE) --profile gpu
 SERVER = $(COMPOSE) -p "$$COMPOSE_PROJECT_NAME-server" -f compose.server.yaml
 
 gpu-prepare: ## the local GPU: the pinned vLLM image (10-20 GB) and the weights of Surya (1.4 GB), once
-	@$(PRODUCT); gpu_host_check || exit 1; \
+	@$(BOUND); gpu_host_check || exit 1; \
 	echo "== the local GPU: image and weights (the first run downloads 12-22 GB)"; \
 	$(COMPOSE) run --rm --no-deps -T init > /dev/null; \
 	$(GPU) run --rm --no-deps -T gpu-prepare
 
 gpu-up: ## start the local GPU of the profile `gpu` (after make up and make gpu-prepare)
-	@$(PRODUCT); gpu_host_check || exit 1; \
+	@$(BOUND); gpu_host_check || exit 1; \
 	[ -n "$$($(TOOLS) ps --status running -q worker 2> /dev/null)" ] \
 	  || { echo "gpu-up: the product is not running: run make up" >&2; exit 1; }; \
 	$(GPU) up -d --no-deps --no-build gpu; \
@@ -286,10 +305,10 @@ server-down: ## on the machine of the GPU: stop the remote server; the weights s
 # (scripts/check.sh, docker/dev/compose.yaml): the engine starts its children only through a launcher, and a
 # check (the payload gate) makes sure they run the code under test. Linux x86_64 only.
 test: builder ## run the suite of tests/ on this working copy, in a container (TESTS="..." selects)
-	@scripts/check.sh test $(TESTS)
+	@BUILDER="$(BUILDER_GIVEN)" scripts/check.sh test $(TESTS)
 
 check: builder ## the full check on a clone of HEAD (a clean tree), then the tests of the components from the same clone; one at a time on a daemon
-	@scripts/check.sh check
+	@BUILDER="$(BUILDER_GIVEN)" scripts/check.sh check
 
 # The component tests need a real daemon: the images are built from this working copy (from the clone of HEAD when
 # `make check` runs this target there, as the last step of its gate) with tags of this invocation, a compose project of this invocation starts `init` and a dedicated launcher
@@ -302,17 +321,12 @@ check: builder ## the full check on a clone of HEAD (a clean tree), then the tes
 # JUnit report, read with the function of scripts/bench_junit_guard.py, counts at least one test of
 # tests/container and none skipped.
 test-components: builder ## run tests/container against real containers (TESTS="..." selects; needs the toolchain image)
-	@set -eu; \
+	@set -eu; . scripts/env-preflight.sh; \
 	head=$$(git rev-parse HEAD); id="mdf-test-$$(git rev-parse --short HEAD)-$$$$"; \
-	uid=$$(id -u); gid=$$(id -g); \
-	if [ "$$uid" = 0 ]; then echo "test-components: run as an ordinary user, not as root" >&2; exit 1; fi; \
-	endpoint=$$(docker context inspect --format '{{.Endpoints.docker.Host}}'); \
-	case "$$endpoint" in unix://*) socket=$${endpoint#unix://} ;; \
-	  *) echo "test-components: the Docker endpoint is not a local socket: $$endpoint" >&2; exit 1 ;; esac; \
-	socket_gid=$$(ls -lnL "$$socket" | awk '{ print $$4 }'); \
+	docker_identity || { echo "test-components: stopped at the identity of the Docker daemon in use" >&2; exit 1; }; \
+	mdf_builder=$$(docker_builder "$(BUILDER_GIVEN)"); \
 	out="$(CURDIR)/.cache/test-components/$$id"; mkdir -p "$$out/fixtures"; \
-	export MDF_COMPOSE_UID="$$uid" MDF_COMPOSE_GID="$$gid" MDF_COMPOSE_DOCKER_SOCKET="$$socket" \
-	  MDF_COMPOSE_DOCKER_GID="$$socket_gid" MDF_COMPOSE_ENGINE_IMAGE="$(IMAGE):engine-$$id" \
+	export MDF_COMPOSE_ENGINE_IMAGE="$(IMAGE):engine-$$id" \
 	  MDF_COMPOSE_DEV_IMAGE="$(IMAGE):dev-$$id" MDF_COMPOSE_SOURCE="$(CURDIR)" MDF_COMPOSE_OUT="$$out" \
 	  MDF_COMPOSE_TEST_MEMORY="$(TEST_MEMORY)" MDF_COMPOSE_MODELS_NAME="$${id}_mdf-models"; \
 	compose="docker compose -p $$id -f docker/dev/compose.yaml --profile suite --profile faults"; \

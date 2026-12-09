@@ -3,7 +3,8 @@
 Positive: for every kind, the inspect of a REAL container created on Docker 29.10 from the launcher's body
 (`tests/fixtures/launcher/inspect-*.json`, recorded by `tests/container/test_child_isolation.py`, see the `README.txt`
 of the fixtures) passes, with its `Hostname`, `Image`, `Cmd`, `Entrypoint` and the defaults of the daemon; the child
-is started. Negative: one field at a time of that inspect is altered; the launcher names it, removes the container
+is started. MFL060: `inspect-rootless-*.json` are recorded on a rootless daemon, with the identity and the daemon
+of their context (UID 0 of its namespace, its storage driver). Negative: one field at a time of that inspect is altered; the launcher names it, removes the container
 without starting it and answers `isolation_unavailable`. A field it does not know, with a value, is refused too.
 """
 import copy
@@ -157,7 +158,7 @@ ALTERED = (
 
 class TestPositiveFixtures(unittest.TestCase):
     def test_there_is_a_recorded_inspect_for_every_kind(self):
-        kinds = {name[len("inspect-"):].split("-")[0] for name in support.fixture_names()}
+        kinds = {name[len("inspect-"):].removeprefix("rootless-").split("-")[0] for name in support.fixture_names()}
         self.assertEqual(kinds, set(launcher.KINDS))
         self.assertIn("inspect-manifest-toolchain-root.json", support.fixture_names())
         self.assertIn("inspect-probe-toolchain.json", support.fixture_names())
@@ -179,7 +180,8 @@ class TestPositiveFixtures(unittest.TestCase):
                 found = support.load_fixture(name)["inspect"]
                 self.assertRegex(found["Id"], r"^[0-9a-f]{64}$")
                 self.assertEqual(found["Config"]["Hostname"], found["Id"][:12])
-                self.assertEqual((found["State"]["Status"], found["Driver"], found["HostConfig"]["Runtime"]), ("created", "overlay2", "runc"))
+                driver = "overlayfs" if name.startswith("inspect-rootless-") else "overlay2"     # MFL060: its store
+                self.assertEqual((found["State"]["Status"], found["Driver"], found["HostConfig"]["Runtime"]), ("created", driver, "runc"))
                 self.assertGreater(len(found["HostConfig"]["MaskedPaths"]), 5)
                 self.assertEqual(found["HostConfig"]["ConsoleSize"], [0, 0])
                 self.assertIn("GraphDriver", found)
@@ -192,9 +194,11 @@ class TestPositiveFixtures(unittest.TestCase):
             with self.subTest(fixture=name):
                 fixture = support.load_fixture(name)
                 found = fixture["inspect"]
+                context = fixture["context"]
+                toolchain_entry = context["image"] if fixture["request"]["image"] == "toolchain" else None
                 body = support.body_for(fixture["request"], launcher.Config(
-                    fixture["context"]["project"], 1000, 1000, fixture["context"]["volumes"], {},
-                    {"app": fixture["context"]["image"]}, fixture["docker"]), t0=fixture["context"]["t0"])
+                    context["project"], context["uid"], context["gid"], context["volumes"], {},
+                    {"app": context["image"]}, fixture["docker"]), t0=context["t0"], toolchain_entry=toolchain_entry)
                 made = support.synth_inspect(body, found["Id"], found["Name"][1:], fixture["context"]["image"]["inspect"]["Config"]["Env"])
                 self.assertEqual(sorted(made["Config"]), sorted(found["Config"]))
                 self.assertEqual(sorted(made["HostConfig"]), sorted(found["HostConfig"]))

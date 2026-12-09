@@ -27,6 +27,7 @@ from markdown_for_llms.engine.codes import Code, EngineError
 
 FAKE_ID = "c0ffee" + "0123456789abcdef" * 3 + "c0ffee0123"       # 64 hex characters
 FIXTURE_PROJECT = "mdf-fixture"
+DOCKER_ROOT = "/var/lib/docker"                 # the folder of a normal daemon, as the fixtures record it
 ROFS = ("EROFS",)
 CASES = (("tool", "toolchain", ["qpdf", "--version"]), ("light", "app", containers.PROBE_PYTHON),
          ("marker", "app", containers.python_command(containers.PROBE_MODULE, ["container"])),
@@ -62,12 +63,18 @@ class Base(support.ComponentCase):
         return outcome, support.parse_shell_probe(outcome.stdout.decode("utf-8", "replace"))
 
 
-def anonymous(text, ident, project, uid, gid):
+def anonymous(text, ident, project, uid, gid, root=DOCKER_ROOT, rootless=False):
     """A recorded inspect without what identifies the host or the run: the ID of the container (and so its
-    hostname and the paths of Docker that hold it), the name of the compose project, the user."""
+    hostname and the paths of Docker that hold it), the name of the compose project, the folder of Docker (its
+    `DockerRootDir`, in the home of the user on a rootless daemon: MFL060), the user. On a rootless daemon the user
+    of the children is 0:0 of its namespace, and it is recorded as it is."""
     text = text.replace(ident, FAKE_ID).replace(ident[:12], FAKE_ID[:12]).replace(project, FIXTURE_PROJECT)
+    if root and root != DOCKER_ROOT:
+        text = text.replace(root, DOCKER_ROOT)
     text = re.sub(r"/var/lib/docker/overlay2/[0-9a-f-]+", "/var/lib/docker/overlay2/" + "0" * 64, text)
     text = re.sub(r'"(Created|StartedAt|FinishedAt)": "[^"]*"', r'"\1": "2026-01-01T00:00:00Z"', text)
+    if rootless:
+        return text
     return text.replace('"%d:%d"' % (uid, gid), '"1000:1000"')
 
 
@@ -192,13 +199,18 @@ class TestCreatedAsAsked(Base):
             "request": request,
             "inspect": found,
         }
+        rootless = config.daemon.get("rootless") is True
+        status, info = self.raw("GET", "/info")
+        self.assertEqual(status, 200, info)
         text = json.dumps(fixture, indent=1, sort_keys=True)
-        text = anonymous(text, found["Id"], config.project, uid, gid)
-        text = text.replace('"uid": %d' % uid, '"uid": 1000').replace('"gid": %d' % gid, '"gid": 1000')
+        text = anonymous(text, found["Id"], config.project, uid, gid, info["DockerRootDir"], rootless)
+        if not rootless:                                    # on a rootless daemon 0 is the user, recorded as it is
+            text = text.replace('"uid": %d' % uid, '"uid": 1000').replace('"gid": %d' % gid, '"gid": 1000')
         text = text.replace(self.attempt, "0123456789abcdef")
         text = text.replace(json.dumps(supervisor.SUPERVISOR), '"<supervisor>"')      # the scripts of the day, not recorded
         text = text.replace(json.dumps(containers.SHELL_PROBE), '"<shell-probe>"')
-        (support.OUT / "fixtures" / ("inspect-%s.json" % label)).write_text(text + "\n")
+        name = ("inspect-rootless-%s.json" if rootless else "inspect-%s.json") % label
+        (support.OUT / "fixtures" / name).write_text(text + "\n")
 
 
 @unittest.skipUnless(support.available(), support.REASON)
@@ -580,11 +592,16 @@ class TestManifest(Base):
         self.assertLess(time.monotonic() - started, 30)
 
     def test_a_root_supervisor_reads_the_lease_of_the_caller(self):
-        """With a lease of one second the regeneration, which takes several, ends well only because its supervisor,
-        root without capabilities, reads the renewals of the caller: without them it would end with 200 at once."""
-        outcome, seen = self.run_manifest(containers.MANIFEST_REGENERATE, lease_seconds=1)
+        """With a lease of one second the regeneration, which takes longer, ends well only because its supervisor,
+        root without capabilities, reads the renewals of the caller: without them it would end with 200 after the
+        lease and one tick of its own. The time is counted from the request, creation and start included, so a run
+        of twice the lease outlived the lease whatever they took up to most of a second; a shorter one would prove
+        nothing. MFL060: the regeneration took 2.2-4.8 s on a rootless daemon (3.2-6.3 s on the normal one), under
+        the 2.5 s this asked before, which was a guess on its length and not a bound of the lease."""
+        lease = 1
+        outcome, seen = self.run_manifest(containers.MANIFEST_REGENERATE, lease_seconds=lease)
         self.assertEqual((outcome.cause, outcome.exit), ("exited", 0))
-        self.assertGreater(outcome.seconds, 2.5)
+        self.assertGreater(outcome.seconds, 2 * lease)
 
     def test_logs_are_of_an_exited_manifest_child_only(self):
         outcome_name = {}

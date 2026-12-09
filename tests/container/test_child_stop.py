@@ -454,21 +454,33 @@ class TestLauncherWithoutDocker(StopCase):
         self.assertRegex(err.splitlines()[-1], r"^docker endpoint unix:///run/absent/docker\.sock: ENOENT; effective uid %d, "
                                                r"gids [0-9,]+; no fallback$" % self.hello["uid"])
 
+    def fault_user(self):
+        """The user of the service `no-group` as compose got it (MDF_COMPOSE_FAULT_USER of `docker_identity`, MFL060):
+        the user of the launcher on a normal daemon, where only the group of the socket is missing; 65534:65534 on a
+        rootless one, where the launcher is the owner of the socket (UID 0 of the namespace)."""
+        config = json.loads((support.OUT / "compose-config.json").read_text())
+        return config["services"]["no-group"]["user"]
+
     def test_the_real_socket_without_its_group(self):
-        """The same socket the working launcher uses, the same user, and no supplementary group: EACCES. The group of
-        the socket is what gives the daemon to the launcher, and nothing else does."""
+        """The same socket the working launcher uses, and neither its owner nor a member of its group: EACCES. The
+        group of the socket (normal daemon) or its owner (rootless daemon) is what gives the daemon to the launcher,
+        and nothing else does."""
         found, out, err = self.run_service("no-group")
         self.assertEqual((found["State"]["ExitCode"], out), (launcher_module.EXIT_ACCESS, ""))
+        user = self.fault_user()
+        uid = int(user.split(":")[0])
+        if not self.hello["docker"].get("rootless"):
+            self.assertEqual(uid, self.hello["uid"])
         line = err.splitlines()[-1]
         self.assertRegex(line, r"^docker endpoint unix:///run/docker\.sock: EACCES; effective uid %d, gids [0-9,]+; no fallback$"
-                         % self.hello["uid"])
+                         % uid)
         gids = line.split("gids ")[1].split(";")[0].split(",")
         working = self.raw_inspect(self.service("launcher"))["HostConfig"]["GroupAdd"]
         self.assertEqual(len(working), 1)
         self.assertNotIn(working[0], gids)
         self.assertEqual(found["HostConfig"]["GroupAdd"] or [], [])
         self.assertEqual((found["HostConfig"]["CapAdd"], found["HostConfig"]["CapDrop"], found["Config"]["User"]),
-                         (None, ["ALL"], "%d:%d" % (self.hello["uid"], int(found["Config"]["User"].split(":")[1]))))
+                         (None, ["ALL"], user))
 
     def test_the_working_launcher_has_the_group_of_the_socket_and_no_capability(self):
         found = self.raw_inspect(self.service("launcher"))
@@ -476,7 +488,10 @@ class TestLauncherWithoutDocker(StopCase):
         self.assertEqual((host["CapAdd"], host["CapDrop"], host["Privileged"], host["ReadonlyRootfs"], host["NetworkMode"]),
                          (None, ["ALL"], False, True, "none"))
         self.assertEqual(found["Config"]["User"].split(":")[0], str(self.hello["uid"]))
-        self.assertNotEqual(found["Config"]["User"].split(":")[0], "0")
+        if not self.hello["docker"].get("rootless"):                   # UID 0 only as the user of a rootless daemon
+            self.assertNotEqual(found["Config"]["User"].split(":")[0], "0")
+        else:
+            self.assertEqual(found["Config"]["User"], "0:0")
         self.assertEqual(len(host["GroupAdd"]), 1)
         self.assertEqual(self.hello["images"]["app"]["id"], found["Image"])        # its children run its own image, by ID
         self.assertEqual(found["Config"]["Hostname"], found["Id"][:12])

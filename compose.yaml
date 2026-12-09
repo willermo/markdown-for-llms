@@ -7,8 +7,11 @@
 # environment of a container or `docker inspect`. The name of the project is the name of the directory: two
 # checkouts share no container, volume or network.
 #
-# Every service runs as the user of the host (never UID 0; `init` is the one exception), with a read-only root,
-# without capabilities, with `no-new-privileges` and a memory cap without swap.
+# Every service runs as the user of the host, never the root of the host (with the normal daemon `init` is the one
+# exception among the services), with a read-only root, without capabilities, with `no-new-privileges` and a memory
+# cap without swap. On a rootless Docker daemon (MFL060) the user of the host is UID 0 of the user namespace of the
+# daemon: there every service runs as 0:0, which the Makefile gives (`docker_identity`). nginx reads
+# docker/nginx/nginx.conf on both daemons; its `user root root;` is ignored when nginx does not run as UID 0.
 #
 #   init       once: gives the root of each named volume to the user, mode 0700 (docker/app/init-volumes.sh).
 #              UID 0 with the capability CHOWN alone, the only capability in the product; no network.
@@ -283,6 +286,12 @@ services:
       - type: bind
         source: ./docker/nginx/local.conf.template
         target: /etc/nginx/templates/default.conf.template
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./docker/nginx/nginx.conf
+        target: /etc/nginx/nginx.conf
         read_only: true
         bind:
           create_host_path: false

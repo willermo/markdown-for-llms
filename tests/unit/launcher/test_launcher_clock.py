@@ -394,7 +394,7 @@ class TestReason(WatchCase):
         work = self.work / "call" / NAME
         for role in ("scratch", "in", "ctl", "stat"):
             (work / role).mkdir(parents=True)
-        sut, fake, clock = support.make(roots={"work": str(self.work)}, uid=os.getuid())
+        sut, fake, clock = support.make(roots={"work": str(self.work)}, **support.own_identity())
         sut.note(NAME, "term")
         self.assertEqual(sut.handle({"op": "inspect", "name": NAME})[0], {"ok": True, "state": "absent", "reaped": "term"})
         self.assertTrue(sut.handle(support.request())[0]["ok"])
@@ -411,7 +411,7 @@ class TestReason(WatchCase):
         request admits, a child whose supervisor does nothing, the launcher's watch once a second of its clock.
         The child is gone within the cap, and the caller reports a timeout, not a memory limit and not a failure."""
         term = launcher.MAXIMA["max_seconds"]
-        sut, fake, clock = support.make(roots={"work": str(self.work)}, uid=os.getuid())
+        sut, fake, clock = support.make(roots={"work": str(self.work)}, **support.own_identity())
         watch = launcher.Watch(sut, clock=clock)
 
         class Direct:

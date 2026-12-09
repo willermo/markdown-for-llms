@@ -15,7 +15,13 @@ admits one container of a name, decided when it is created. So:
 
 The script runs for real, in a synthetic checkout, with `docker` and `make` replaced by recorders. The real double
 start is among the evidence of the run.
+
+MFL060 (plan r2 §3.2, §5.1, App. H; E-1): the checkout is in a path with a space (B-PATH: every path reaches compose as
+one argument); the identity of the containers is the one of the daemon in use (`docker_identity`, the user of the host
+given by `fake_host`), and so is the capped builder (`docker_builder`, with a `BUILDER` given passed on, also to the
+tests of the components).
 """
+import json
 import os
 from pathlib import Path
 import re
@@ -26,23 +32,38 @@ import tempfile
 import time
 import unittest
 
+import fake_host
+
 ROOT = Path(__file__).resolve().parents[2]
+TOOLCHAIN = Path("markdown_for_llms") / "engine" / "data" / "toolchain.json"
+ROOTLESS = '["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]'
 GIT = ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "init.defaultBranch=main",
        "-c", "commit.gpgsign=false"]
 # A `docker` that records its arguments, one invocation per line, and answers what the script reads. It keeps the
 # one fact of Docker the exclusion rests on: a container that exists keeps its name. `$FAKE_STATE/reserved` is that
 # container, with the project it belongs to: made by the `up --no-start` of a check, refused while it is there,
 # removed only by the `down` of the project that made it.
+# MFL060: it also records each invocation one argument per bracket (FAKE_ARGV, B-PATH), the identity compose gets
+# (FAKE_STATE/identity), and answers the readings of `docker_identity` and `docker_builder`.
 DOCKER = r'''#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_LOG"
+[ -z "${FAKE_ARGV:-}" ] || { for argument; do printf '[%s]' "$argument"; done; echo; } >> "$FAKE_ARGV"
 project=
 if [ "${1:-}" = compose ] && [ "${2:-}" = -p ]; then project=$3; fi
+identity() { echo "$1 $MDF_COMPOSE_UID $MDF_COMPOSE_GID $MDF_COMPOSE_DOCKER_GID ${MDF_COMPOSE_FAULT_USER:-unset}" >> "$FAKE_STATE/identity"; }
+case "$*" in *" up --no-start --no-deps "*) identity reserve ;; esac
 case "$*" in
   "version --format {{.Server.Arch}}") echo amd64 ;;
   "version --format"*) echo "docker 0.0.test api 1.45 linux/amd64" ;;
   "context inspect"*) echo "unix://$FAKE_SOCKET" ;;
+  "context show") echo "${FAKE_CONTEXT:-default}" ;;
+  "info --format {{json .SecurityOptions}}") echo "${FAKE_OPTIONS:-[\"name=seccomp,profile=builtin\"]}" ;;
+  "buildx inspect "*)
+    printf 'Name: %s\nDriver: docker-container\n\nNodes:\nName: %s0\nEndpoint: %s\n' "$3" "$3" "${FAKE_CONTEXT:-default}"
+    printf 'Driver Options: image="%s" memory="6g" memory-swap="6g"\n' "$FAKE_BUILDKIT" ;;
   "volume inspect"*) [ "${FAKE_NO_VOLUME:-}" = 1 ] && exit 1; echo "[]" ;;
   "image inspect"*) echo "mdf-app:x sha256:0000" ;;
+  *" --profile faults config --format json") identity faults; echo "{}" ;;
   *" config --format json") echo "{}" ;;
   *" up --no-start --no-deps check")
     if [ "${FAKE_NAME_TAKEN:-}" = 1 ] || [ -e "$FAKE_STATE/reserved" ]; then
@@ -68,8 +89,8 @@ exit 0
 MAKE = r'''#!/bin/sh
 printf 'make %s\n' "$*" >> "$FAKE_LOG"
 if [ "${1:-}" = -C ]; then cd "$2" || exit 9; fi
-printf 'cwd=%s\ttracked=%s\treservation=%s\n' "$(pwd -P)" "$(cat tracked.txt 2> /dev/null)" \
-  "$([ -e "$FAKE_STATE/reserved" ] && echo held || echo free)" >> "$FAKE_STATE/components"
+printf 'cwd=%s\ttracked=%s\treservation=%s\tbuilder=%s\n' "$(pwd -P)" "$(cat tracked.txt 2> /dev/null)" \
+  "$([ -e "$FAKE_STATE/reserved" ] && echo held || echo free)" "${BUILDER-unset}" >> "$FAKE_STATE/components"
 if [ "${FAKE_COMPONENTS_HOLD:-}" = 1 ]; then
   : > "$FAKE_STATE/components-started"
   while [ ! -e "$FAKE_STATE/release" ]; do sleep 0.05; done
@@ -94,12 +115,15 @@ class CheckScript(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.base = Path(os.path.realpath(tmp.name))
-        self.top = self.base / "Checkout-Of.The_Tests"          # its compose project: checkout-ofthe_tests
+        # its compose project: checkout-ofthe_tests; in a folder with a space (MFL060, B-PATH)
+        self.top = self.base / "with space" / "Checkout-Of.The_Tests"
         (self.top / "scripts").mkdir(parents=True)
         (self.top / "docker" / "dev").mkdir(parents=True)
         (self.top / "docker" / "app").mkdir()
         shutil.copy(ROOT / "scripts" / "check.sh", self.top / "scripts" / "check.sh")
         shutil.copy(ROOT / "scripts" / "env-preflight.sh", self.top / "scripts" / "env-preflight.sh")
+        (self.top / TOOLCHAIN).parent.mkdir(parents=True)               # the record of the capped builder
+        shutil.copy(ROOT / TOOLCHAIN, self.top / TOOLCHAIN)
         for name in ("compose.yaml", "compose.public.yaml"):
             (self.top / name).write_text("services: {}\n")
         (self.top / "docker" / "dev" / "compose.yaml").write_text("name: synthetic\n")
@@ -115,6 +139,7 @@ class CheckScript(unittest.TestCase):
         for name, body in (("docker", DOCKER), ("make", MAKE)):
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
+        host = fake_host.install(self.bin)
         self.log = self.base / "docker.log"
         self.state = self.base / "state"                        # what the two recorders share: the name of the check
         self.state.mkdir()
@@ -125,6 +150,7 @@ class CheckScript(unittest.TestCase):
         self.addCleanup(server.close)
         self.env = {"PATH": "%s:%s" % (self.bin, os.environ.get("PATH", "/usr/bin:/bin")), "HOME": str(self.base),
                     "FAKE_LOG": str(self.log), "FAKE_SOCKET": str(self.socket), "FAKE_STATE": str(self.state),
+                    "FAKE_BUILDKIT": json.loads((ROOT / TOOLCHAIN).read_text())["builder"]["image"], **host,
                     "GIT_CONFIG_GLOBAL": "/dev/null",
                     "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
                     "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.invalid"}
@@ -223,7 +249,7 @@ class CheckScript(unittest.TestCase):
         build = calls[self.at(calls, r"^buildx build")]
         self.assertIn(str(clone / "docker" / "app" / "Dockerfile"), build)   # built from the clone, never the working copy
         self.assertTrue(build.endswith(" " + str(clone)))
-        self.assertIn("--builder mdf-bench-toolchain", build)               # the capped builder
+        self.assertIn("--builder mdf-bench-toolchain ", build)              # the capped builder of the context `default`
 
     def test_a_name_that_is_taken_stops_there_and_removes_only_its_own_project(self):
         done, calls = self.run_script("check", FAKE_NAME_TAKEN="1")
@@ -299,7 +325,7 @@ class CheckScript(unittest.TestCase):
         self.assertEqual((self.top / "tracked.txt").read_text(), "edited while the check runs\n")   # the copy did change
         clone = self.clone()
         (seen,) = self.components()
-        self.assertEqual(seen, {"cwd": str(clone), "tracked": COMMITTED.strip(), "reservation": "held"})
+        self.assertEqual(seen, {"cwd": str(clone), "tracked": COMMITTED.strip(), "reservation": "held", "builder": ""})
         self.assertIn("make -C %s --no-print-directory test-components" % clone, calls)
         # said in the output of the gate: where the components run, and under which name
         self.assertIn("== component tests from the clone of HEAD: %s" % clone, done.stdout)
@@ -398,6 +424,62 @@ class CheckScript(unittest.TestCase):
         self.assertIn("volume inspect another_volume", calls)
         done, calls = self.run_script("unknown")
         self.assertEqual((done.returncode, calls), (2, []))
+
+    def test_every_path_reaches_compose_whole(self):
+        """B-PATH (plan r2 App. H): the checkout is in a folder with a space; after each `-f` the whole path of the
+        compose file, one argument, for every call of the project of the check and of the test."""
+        argv = self.base / "argv.log"
+        for mode in ("check", "test"):
+            with self.subTest(mode=mode):
+                argv.write_text("")
+                done, _ = self.run_script(mode, FAKE_ARGV=str(argv))
+                self.assertEqual(done.returncode, 0, done.stderr)
+                src = self.clone() if mode == "check" else self.top
+                calls = [re.findall(r"\[([^\]]*)\]", line) for line in argv.read_text().splitlines()]
+                project = [c for c in calls if c[:2] == ["compose", "-p"] and c[2].startswith("mdf-")]
+                self.assertTrue(project)
+                for call in project:
+                    self.assertEqual(call[3:5], ["-f", str(src / "docker" / "dev" / "compose.yaml")], call)
+                for call in calls:
+                    if "-f" in call:
+                        self.assertTrue(call[call.index("-f") + 1].startswith((str(src), "compose.")), call)
+                shutil.rmtree(self.top / ".cache")
+
+    def identities(self):
+        path = self.state / "identity"
+        seen = path.read_text().splitlines() if path.exists() else []
+        path.unlink(missing_ok=True)
+        return seen
+
+    def test_the_identity_of_the_daemon_in_use(self):
+        """MFL060 (plan r2 §3.2): the user of the host on a normal daemon, UID 0 of the namespace on a rootless one;
+        the faults profile gets its own user, which is neither."""
+        done, _ = self.run_script("test")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.identities(), ["faults 1000 1000 126 1000:1000", "reserve 1000 1000 126 1000:1000"])
+        done, _ = self.run_script("test", FAKE_OPTIONS=ROOTLESS)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.identities(), ["faults 0 0 0 65534:65534", "reserve 0 0 0 65534:65534"])
+        # the root of the host: refused before any call to Docker
+        done, calls = self.run_script("test", FAKE_HOST_UID="0")
+        self.assertEqual((done.returncode, calls), (1, []))
+        self.assertIn("not as root", done.stderr)
+
+    def test_the_builder_of_the_context_or_the_one_given(self):
+        """MFL060 (plan r2 §5.1; E-1): the build and the tests of the components use the same builder."""
+        for env, name, given in (({}, "mdf-bench-toolchain", ""),
+                                 ({"FAKE_CONTEXT": "rootless"}, "mdf-bench-toolchain-rootless", ""),
+                                 ({"BUILDER": "chosen-1", "FAKE_CONTEXT": "rootless"}, "chosen-1", "chosen-1")):
+            with self.subTest(env=env):
+                done, calls = self.run_script("check", **env)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                builds = [c for c in calls if c.startswith("buildx build")]
+                self.assertEqual(len(builds), 2)
+                self.assertTrue(all(b.startswith("buildx build --builder %s " % name) for b in builds), builds)
+                self.assertIn("buildx inspect %s" % name, calls)
+                (seen,) = self.components()
+                self.assertEqual(seen["builder"], given)                # passed on as given: the context decides again
+                shutil.rmtree(self.top / ".cache")
 
 
 if __name__ == "__main__":

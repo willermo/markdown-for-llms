@@ -10,10 +10,15 @@
 #   1. the build context scripts/bench-toolchain/ is copied under .cache/prepare-toolchain/, every file with mode
 #      0644 and one fixed time (BuildKit keys its cache on them), and the copy is verified against toolchain.json
 #      in a container of the image `engine` without network;
-#   2. the copy is built with the capped builder (the Makefile creates it) and tagged `mdf-bench-toolchain:candidate`;
+#   2. the copy is built with the capped builder of the Docker context in use (`docker_builder`: BUILDER, else the
+#      one of the context, created or checked) and tagged `mdf-bench-toolchain:candidate` by the build itself; its
+#      ID is read from the daemon in use (`docker image inspect`): on the store of containerd the iidfile can give
+#      the digest of the manifest, not the ID of the image (MFL060, E-2). Both are printed;
 #   3. `mdf prepare --toolchain` runs in the `cli` container: through the launcher, every file of the candidate is
-#      verified against its content manifest and the self-test runs on it;
-#   4. only then the image gets its tag, by ID, and the tag `candidate` is removed.
+#      verified against its content manifest and the self-test runs on it; the build that succeeds is never a
+#      verification;
+#   4. only then the image gets its tag, by the ID the launcher verified, and the tag `candidate` is removed, also
+#      when a step fails.
 # The launcher of the project is started when it does not run (with `init` before it); nothing else is.
 set -eu
 
@@ -25,7 +30,7 @@ top=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$top"
 . scripts/env-preflight.sh
 compose_environment "$env_file"
-BUILDER=${BUILDER:-mdf-bench-toolchain}
+builder=$(docker_builder "${BUILDER:-}")
 ENGINE_IMAGE=${MDF_COMPOSE_ENGINE_IMAGE:-mdf-app:engine}
 compose="docker compose --env-file /dev/null --profile tools"
 python="/opt/mdf/venv/bin/python -I -B"
@@ -55,16 +60,22 @@ TZ=UTC touch -t 202601010000.00 "$out/context"/*
 # shellcheck disable=SC2086
 docker run $closed -v "$out/context:/context:ro" "$ENGINE_IMAGE" $python -m markdown_for_llms.engine.toolchain context /context
 
-echo "prepare: building the toolchain image (log: $out/build.log)"
-# shellcheck disable=SC2086
-docker buildx build --builder "$BUILDER" --load --provenance=false --sbom=false --progress=plain --iidfile "$out/iid" \
-  $no_cache -f "$out/context/Dockerfile" "$out/context" > "$out/build.log" 2>&1 \
-  || { tail -n 20 "$out/build.log" >&2; echo "prepare: the build of the toolchain image failed" >&2; exit 1; }
-built=$(cat "$out/iid")
-docker tag "$built" mdf-bench-toolchain:candidate
-
 untag() { docker image rm mdf-bench-toolchain:candidate > /dev/null 2>&1 || true; }
 trap untag EXIT
+echo "prepare: building the toolchain image with the builder $builder (log: $out/build.log)"
+# shellcheck disable=SC2086
+docker buildx build --builder "$builder" --load --provenance=false --sbom=false --progress=plain --iidfile "$out/iid" \
+  -t mdf-bench-toolchain:candidate $no_cache -f "$out/context/Dockerfile" "$out/context" > "$out/build.log" 2>&1 \
+  || { tail -n 20 "$out/build.log" >&2; echo "prepare: the build of the toolchain image failed" >&2; exit 1; }
+# the ID of the candidate on the daemon in use, not the iidfile (E-2)
+built=$(docker image inspect --format '{{.Id}}' mdf-bench-toolchain:candidate) \
+  || { echo "prepare: the candidate mdf-bench-toolchain:candidate is not on the Docker daemon in use" >&2; exit 1; }
+hex=${built#sha256:}
+case "$hex" in *[!0-9a-f]*) hex= ;; esac
+if [ "sha256:$hex" != "$built" ] || [ "${#hex}" -ne 64 ]; then
+  echo "prepare: the ID of the candidate is not an ID of an image: '$built'" >&2; exit 1
+fi
+echo "prepare: candidate $built (iidfile: $(cat "$out/iid" 2> /dev/null || echo none))"
 # shellcheck disable=SC2086
 $compose run --rm -T --no-deps cli mdf prepare --toolchain > "$out/verify.log" 2>&1 \
   || { tail -n 20 "$out/verify.log" >&2; echo "prepare: the candidate did not pass the verification" >&2; exit 1; }

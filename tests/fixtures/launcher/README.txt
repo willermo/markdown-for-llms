@@ -20,3 +20,13 @@ Each file holds the answer of a real Docker daemon to `GET /containers/{id}/json
 - Made anonymous when recorded: the ID of the container (and so its hostname) is replaced by a fixed one, the name of the compose project by `mdf-fixture`, the user by `1000:1000`, the attempt by `0123456789abcdef`, the timestamps by a fixed instant and the layer directories of Docker by zeros. The image IDs are those of local builds. No path of a home directory, user name or host name is in them (`tests/unit/test_repository_hygiene.py` checks the paths).
 
 Record them again when the body of a kind changes on purpose, or to add the inspect of another version of Docker.
+
+`inspect-rootless-<kind>-<image>.json`: the same, on a rootless daemon (MFL060)
+-------------------------------------------------------------------------------
+
+The same recording, the same fields, on a rootless Docker daemon, where the children run as 0:0, UID 0 of the user namespace of the daemon, which is the user of the host.
+
+- Recorded by the same test during `make test-components` on the rootless daemon (`TestCreatedAsAsked.record` names them `inspect-rootless-*` when the launcher says the daemon is rootless); copied here by hand.
+- Daemon: Docker Engine 29.10.1 rootless (API 1.57, runc, cgroup v2 with the systemd driver, the image store of containerd with the snapshotter `overlayfs`, no AppArmor profile) on Linux x86_64, 2026-12-09.
+- Made anonymous as the others, with two differences: the user and the `uid` and `gid` of the context stay 0, as recorded, because on this daemon 0 is the user; and the `DockerRootDir` of the daemon, in the home of the user, is replaced by `/var/lib/docker`. With the store of containerd `GraphDriver.Data` is `null`: no layer directory is recorded.
+- Compared with the inspects of the normal daemon field by field when recorded: only the user (`0:0`), the context (`uid`, `gid`, `rootless`, `apparmor`, the version), the image IDs of the local builds and the storage driver (`overlayfs`) differ; the masked and read-only paths, the mounts, the limits, the ulimits, seccomp and `no-new-privileges` are the same.

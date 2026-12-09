@@ -237,8 +237,8 @@ class TestFolders(unittest.TestCase):
         self.refused("two sources on the same directory", mounts=same)
 
     def test_the_launcher_refuses_the_run_and_docker_never_hears(self):
-        sut, fake, _ = support.make(roots=self.roots)
-        sut.config.uid = self.uid
+        sut, fake, _ = support.make(roots=self.roots, **support.own_identity())     # the folders are of this process
+        self.assertEqual(sut.config.uid, self.uid)
         request = support.request("marker", name=self.name)
         self.assertTrue(sut.answer(__import__("json").dumps(request).encode(), self.uid)[0]["ok"])
         ctl = self.work / "call" / self.name / "ctl"

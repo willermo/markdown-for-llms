@@ -9,6 +9,7 @@ synthesized from its body as Docker 29 does (`synth_inspect`) or a recorded insp
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 
@@ -27,7 +28,7 @@ APP_ENV = ["PATH=/opt/mdf/venv/bin:/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8"
 VOLUMES = {"work": PROJECT + "_mdf-work", "run": PROJECT + "_mdf-run", "models": PROJECT + "_mdf-models",
            "cpuserver": PROJECT + "_mdf-cpu-server"}
 DAEMON = {"version": "29.10.0", "api": "1.57", "runtime": "runc", "apparmor": "docker-default", "architecture": "x86_64",
-          "cgroup_driver": "systemd"}
+          "cgroup_driver": "systemd", "rootless": False}
 LIMITS = {"memory_mib": 256, "pids": 64, "fsize_mib": 64, "nofile": 256, "tmpfs_mib": 16, "max_seconds": 120,
           "lease_seconds": 30}
 ATTEMPT = "mdf-eng-0123456789abcdef"
@@ -233,6 +234,14 @@ class Clock:
         self.now += seconds
 
 
+def own_identity():
+    """The configuration a launcher would have as the user of this process, for the tests whose folders are real
+    (their owner is this process). UID 0 only as `serve` admits it: 0:0 on a rootless daemon, where the suite runs as
+    UID 0 of the namespace in its container (MFL060); elsewhere the UID and GID of the process on a normal daemon."""
+    uid, gid = os.getuid(), os.getgid()
+    return dict(uid=uid, gid=gid, daemon=dict(DAEMON, rootless=uid == 0 and gid == 0))
+
+
 def make(fake=None, clock=None, **over):
     """(launcher, fake Docker, clock) with the configuration of the tests."""
     fake = fake or FakeDocker()
@@ -301,10 +310,11 @@ def golden_cases():
     return cases
 
 
-def body_for(case_request, launcher_config=None, t0=1000.0):
-    """The body the launcher builds for a request, with the toolchain image as the fake knows it."""
+def body_for(case_request, launcher_config=None, t0=1000.0, toolchain_entry=None):
+    """The body the launcher builds for a request, with the toolchain image as the fake knows it, or as a recorded
+    fixture gives it (`toolchain_entry`: the ID of an image built on another daemon is its own, MFL060)."""
     cfg = launcher_config or config()
-    entry = {"id": toolchain_id(), "architecture": "amd64", "inspect": image_inspect(toolchain_id(), TOOLCHAIN_ENV)}
+    entry = toolchain_entry or {"id": toolchain_id(), "architecture": "amd64", "inspect": image_inspect(toolchain_id(), TOOLCHAIN_ENV)}
     cfg = launcher.Config(cfg.project, cfg.uid, cfg.gid, cfg.volumes, cfg.roots, dict(cfg.images, toolchain=entry), cfg.daemon)
     kind, name, prefix, image, argv, variables, limits = launcher.check_request(case_request)
     user = launcher.check_command(kind, image, argv)

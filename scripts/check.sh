@@ -35,13 +35,12 @@ cd "$top"
 [ "$mode" = test ] || [ "$#" -eq 0 ] || { echo "check: no arguments" >&2; exit 2; }
 if [ "$mode" = check ] && [ -n "$(git status --porcelain)" ]; then echo "STOP tree not clean" >&2; exit 1; fi
 head=$(git rev-parse HEAD)
-uid=$(id -u); gid=$(id -g)
-[ "$uid" != 0 ] || { echo "STOP run as an ordinary user, not as root" >&2; exit 1; }
+# who the containers are on the daemon in use (MFL060): the user of the host and the group of the socket on a normal
+# daemon, 0:0 of the namespace on a rootless one; the root of the host is refused before any call to Docker
+. scripts/env-preflight.sh
+docker_identity || { echo "STOP the identity of the containers on the Docker daemon in use (above)" >&2; exit 1; }
 arch=$(docker version --format '{{.Server.Arch}}')
 [ "$arch" = amd64 ] || { echo "STOP the checks run on linux/amd64 only (this daemon: $arch)" >&2; exit 1; }
-endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
-case "$endpoint" in unix://*) socket=${endpoint#unix://} ;; *) echo "STOP the Docker endpoint is not a local socket: $endpoint" >&2; exit 1 ;; esac
-socket_gid=$(ls -lnL "$socket" | awk '{ print $4 }')
 # the compose project of the product of this checkout: its name is the one compose derives from the directory
 product=$(basename "$top" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')
 weights=${MDF_COMPOSE_MODELS_VOLUME:-${product}_mdf-models}
@@ -53,9 +52,11 @@ id="$(git rev-parse --short HEAD)-$(date -u +%Y%m%dt%H%M%Sz)-$$"
 project="mdf-$mode-$id"
 out="$top/.cache/full-check/$id"
 mkdir -p "$out/proof"
-BUILDER=${BUILDER:-mdf-bench-toolchain}
+# the builder given (make passes BUILDER as it was given), else the one of the Docker context in use (docker_builder)
+given=${BUILDER:-}
+builder=$(docker_builder "$given") || { echo "STOP the builder (above)" >&2; exit 1; }
 IMAGE=${IMAGE:-mdf-app}
-build="docker buildx build --builder $BUILDER --load --provenance=false --sbom=false"
+build="docker buildx build --builder $builder --load --provenance=false --sbom=false"
 
 if [ "$mode" = check ]; then
   # a clone of HEAD of its own: a real `.git` directory also from a worktree, and nothing of the working copy
@@ -79,18 +80,19 @@ else
   common=$(git rev-parse --path-format=absolute --git-common-dir)
 fi
 
-export MDF_COMPOSE_UID="$uid" MDF_COMPOSE_GID="$gid" MDF_COMPOSE_DOCKER_SOCKET="$socket" MDF_COMPOSE_DOCKER_GID="$socket_gid" \
-  MDF_COMPOSE_ENGINE_IMAGE="$IMAGE:engine-$id" MDF_COMPOSE_DEV_IMAGE="$IMAGE:dev-$id" MDF_COMPOSE_SOURCE="$src" \
+# the identity and the socket are exported by docker_identity (MDF_COMPOSE_FAULT_USER too, for the profile faults)
+export MDF_COMPOSE_ENGINE_IMAGE="$IMAGE:engine-$id" MDF_COMPOSE_DEV_IMAGE="$IMAGE:dev-$id" MDF_COMPOSE_SOURCE="$src" \
   MDF_COMPOSE_TARGET="$target" MDF_COMPOSE_OUT="$out" MDF_COMPOSE_PROOF="$proof_host" MDF_COMPOSE_PROOF_TARGET="$proof" \
   MDF_COMPOSE_MODELS_NAME="$weights" MDF_COMPOSE_WEIGHTS_VOLUME="$weights" MDF_COMPOSE_COMMON="${common:-/nonexistent}" \
   MDF_COMPOSE_HEAD="$head" MDF_COMPOSE_TEST_MEMORY="${MDF_COMPOSE_CHECK_MEMORY:-12g}" \
   MDF_COMPOSE_CHECK_MEMORY="${MDF_COMPOSE_CHECK_MEMORY:-12g}"
-compose="docker compose -p $project -f $src/docker/dev/compose.yaml --profile $service"
+# a function, not a string split by the shell: the path of the checkout can hold a space (B-PATH, MFL060)
+compose() { docker compose -p "$project" -f "$src/docker/dev/compose.yaml" --profile "$service" "$@"; }
 
 settle() {
   # the launcher of this project and the children it started; the containers of the project stay where they are
-  $compose logs --no-color launcher > "$out/launcher.log" 2>&1 || true
-  $compose stop -t 30 launcher > /dev/null 2>&1 || true
+  compose logs --no-color launcher > "$out/launcher.log" 2>&1 || true
+  compose stop -t 30 launcher > /dev/null 2>&1 || true
   docker ps -a --filter "label=mdf.project=$project" --format '{{.ID}}' | while read -r child; do
     docker container rm -f "$child" > /dev/null 2>&1 || true; done
 }
@@ -98,7 +100,7 @@ cleanup() {
   # the children of this project only, then the project itself: its containers (with the one that holds the name
   # of the check), its network, its volumes, and the two tags of the invocation
   settle
-  $compose down -v --remove-orphans > "$out/down.log" 2>&1 || true
+  compose down -v --remove-orphans > "$out/down.log" 2>&1 || true
   docker image rm "$IMAGE:engine-$id" "$IMAGE:dev-$id" > /dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -140,7 +142,7 @@ $build -f "$src/docker/app/Dockerfile" --target dev -t "$IMAGE:dev-$id" "$src" >
 cat "$out/proof/images.txt"
 
 # the reservation: the container of the check is created, not started, before the launcher and its volumes are used
-if ! $compose up --no-start --no-deps "$service" > "$out/reserve.log" 2>&1; then
+if ! compose up --no-start --no-deps "$service" > "$out/reserve.log" 2>&1; then
   if [ "$mode" = check ] && grep -q 'mdf-full-check' "$out/reserve.log"; then
     echo "STOP another full check is running on this Docker daemon (the container mdf-full-check exists)." >&2
     echo "     If no check is running, one was interrupted: look at it with" >&2
@@ -152,10 +154,10 @@ if ! $compose up --no-start --no-deps "$service" > "$out/reserve.log" 2>&1; then
   fi
   exit 1
 fi
-$compose up -d launcher > "$out/up.log" 2>&1 || { cat "$out/up.log" >&2; echo "STOP launcher" >&2; exit 1; }
+compose up -d launcher > "$out/up.log" 2>&1 || { cat "$out/up.log" >&2; echo "STOP launcher" >&2; exit 1; }
 
 rc=0
-container=$($compose ps -a -q "$service")
+container=$(compose ps -a -q "$service")
 if [ "$mode" = check ]; then
   docker start --attach "$container" || rc=$?
 else
@@ -191,7 +193,7 @@ if [ "$mode" = check ]; then
     echo "== component tests from the clone of HEAD: $src"
     echo "reservation held until they end: ${held#/} (container $container)"
     components=0
-    make -C "$src" --no-print-directory test-components || components=$?
+    BUILDER="$given" make -C "$src" --no-print-directory test-components || components=$?
     # the evidence of the components is in the clone; a link leaves it where `make test-components` puts it
     mkdir -p "$top/.cache/test-components"
     for found in "$src"/.cache/test-components/*/; do

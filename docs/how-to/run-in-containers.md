@@ -2,11 +2,11 @@
 
 For someone who wants to convert documents on their own computer, from the browser or from a terminal. The whole product runs in containers started by `make`: nothing of it needs a Python, a virtual environment or `systemd` on the host.
 
-**Tested**: one user on Linux x86_64 with Docker Engine 29, the CPU only, the loopback address. **Expected to work, not proven**: Linux arm64, macOS and Windows through Docker Desktop (on Windows keep the checkout in the filesystem of WSL). On arm64 the tools of the toolchain image run emulated and the local CPU server of the `marker-server` route is not available. **Designed and tested with fake servers only**: your own GPU, on this computer or on another machine ([below](#your-own-gpu-on-this-computer-or-on-another-machine)). Public, LAN and multi-user use are not supported.
+**Tested**: one user on Linux x86_64 with a rootless Docker Engine 29, the CPU only, the loopback address. **Expected to work, not proven**: the normal Docker daemon (tested before the rootless change, now with fake daemons), Linux arm64, macOS and Windows through Docker Desktop (on Windows keep the checkout in the filesystem of WSL). On arm64 the tools of the toolchain image run emulated and the local CPU server of the `marker-server` route is not available. **Designed and tested with fake servers only**: your own GPU, on this computer or on another machine ([below](#your-own-gpu-on-this-computer-or-on-another-machine)). Public, LAN and multi-user use are not supported.
 
 ## What you need
 
-- `git`, `make` and Docker Engine 26 or newer with the `buildx` and `compose` plugins, with cgroup v2, not rootless, reachable by your user through a local socket;
+- `git`, `make` and Docker Engine 26 or newer with the `buildx` and `compose` plugins, with cgroup v2, normal or rootless (a rootless one with the memory, cpu, io and pids controllers delegated to your user, for the caps of the containers), reachable by your user through a local socket;
 - about 12 GB of memory for a conversion with Marker (or a lower `MDF_MEMORY_MIB`), and 6-7 GB of disk for the images, the toolchain image and the weights.
 
 ## Start it
@@ -23,6 +23,8 @@ The archive (your documents and their conversions) is `./data`, the state (the s
 
 That sharing is a limit, for whoever keeps two working copies on one Docker daemon. All of them build and use the same two tags, `mdf-app:engine` and `mdf-app:api`: a `make up` or `make rebuild` in one copy changes the images that `make restart` and `mdf` (`bin/mdf`) use in the other, so the services created again there, and the one-off container of `mdf`, run the code of the other copy. The worker compares its code with that of the launcher at every check of the routes and takes no job while they differ (`isolation_unavailable`, `stale engine image`), but that covers a difference between those two alone: it does not see a `make restart` that created both again from the tag of the other copy, nor an `mdf convert` whose container comes from it. With two copies on one daemon, run `make up` again in the copy you are about to use. `make check`, `make test` and `make test-components` have tags of their own for each invocation and are not concerned.
 
+With a rootless daemon the containers run as UID 0 of your user namespace, which is you on the host: `./data` and `./state` stay yours. The archive and the state are bound to the Docker daemon of their first `make up` (`state/docker-daemon`); on another daemon every command stops and says so. To move them: `make down` on the old daemon, then `make bind-daemon CONFIRM=<the identifier of the old daemon>` on the new one (the message gives both commands); an archive older than the binding needs `make bind-daemon` once, on its own daemon. Images, weights, volumes and the builder of the images (`mdf-bench-toolchain-<context>`, `mdf-bench-toolchain` for the context `default`) belong to each daemon: the first `make up` on the new one builds and downloads them again (2-3 GB). With two daemons on one machine (`docker context ls`), name the one to use: `DOCKER_CONTEXT=rootless make up`.
+
 ## The commands
 
 | Command | What it does |
@@ -38,6 +40,7 @@ That sharing is a limit, for whoever keeps two working copies on one Docker daem
 | `make bench` | the bench of the local routes (`BENCH="..."` for other arguments; see [the bench guide](bench.md)) |
 | `make clean` | removes the containers, the networks and the work volumes; never the archive, the state or the weights |
 | `make clean-archive CONFIRM=<id>` | deletes the archive, only with its own identifier and the product stopped |
+| `make bind-daemon` | binds the archive and the state to the Docker daemon in use, with the product stopped (`CONFIRM=<id>` to move them from the daemon they are bound to) |
 | `make gpu-prepare`, `make gpu-up`, `make gpu-down` | the local GPU: image and weights once, start, stop ([your own GPU](#your-own-gpu-on-this-computer-or-on-another-machine)) |
 | `make server-prepare`, `make server-up`, `make server-down` | on another machine: the remote GPU server, from a checkout there |
 | `make check`, `make test`, `make test-components` | the checks of a developer ([the full check](uv-environment.md#run-the-full-check)) |
@@ -127,7 +130,7 @@ mdf routes
 
 Both run Surya on vLLM with the image and the model of the rented presets (`vllm/vllm-openai` pinned by digest, `datalab-to/surya-ocr-2.5` at its pinned revision), behind a small front of the project (`markdown_for_llms/gpu/local_front.py`) that forwards only what Surya asks: the list of the models, the version, the metrics and the completions. They cost nothing: no session, no spend ledger, no cap.
 
-What they need: an NVIDIA card with 24 GB (the arguments of vLLM are those of a 24 GB card), a driver with CUDA 13 or newer, the NVIDIA Container Toolkit (Linux) or the CUDA of WSL2, an amd64 machine; never a Mac. The vLLM image is 10-20 GB, the weights 1.4 GB.
+What they need: an NVIDIA card with 24 GB (the arguments of vLLM are those of a 24 GB card), a driver with CUDA 13 or newer, the NVIDIA Container Toolkit (Linux) or the CUDA of WSL2, an amd64 machine; never a Mac. The vLLM image is 10-20 GB, the weights 1.4 GB. With a rootless daemon the NVIDIA Container Toolkit must be configured for it (`no-cgroups = true`, a setting of the whole machine, made by its administrator): designed, not tested.
 
 ### The local GPU (`gpu-local`)
 
@@ -192,7 +195,9 @@ Limits you should know:
 
 | What you see | What to do |
 | --- | --- |
-| `make up` stops at "access to Docker as the launcher" | your user does not reach the Docker socket of the context in use with the group of that socket; the message names the socket and the group |
+| `make up` stops at "access to Docker as the launcher" | your user does not reach the Docker socket of the context in use (with the normal daemon through the group of that socket, with a rootless daemon as its owner); the message names the socket and the group |
+| a command stops with "are bound to the Docker daemon …, not to the one in use", or "made before it was bound to a Docker daemon" | the archive and the state belong to another daemon: run the command there (`DOCKER_CONTEXT=<its context>`), or move them once with `make bind-daemon`, the product stopped; the message gives the commands |
+| a build stops with "the builder … builds on another daemon, or without its caps" | a builder of that name has a node on another daemon, or other limits: remove it with `docker buildx rm <name>` (never done for you), or name another one with `BUILDER=` |
 | `make up` or `make restart` stops at "settings" | the env file is refused: the message names the setting, or says that the archive was created with other settings |
 | `make status`: `stale engine image: run make up` | the images were rebuilt while a worker of the old image went on: `make up` |
 | `make status`: a service "started again by Docker" | the service leaves with an error and Docker starts it again (it does so for ever): the line shows the last error of its log, `make logs SERVICE=...` the rest |

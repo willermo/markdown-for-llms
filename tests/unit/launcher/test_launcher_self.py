@@ -8,7 +8,11 @@
   endpoint, the error and the effective UID and GIDs; no fallback.
 - Identity: its own container is the one container with the compose labels of its project and service, running,
   whose ID starts with its hostname; zero, two, or another hostname: it does not start.
-- Host: cgroup v2, not rootless.
+- Host: cgroup v2. MFL060 (plan r2 §4.1-4.2; E-8): a rootless daemon is said in what it keeps of the daemon
+  (`rootless`, from the exact element `name=rootless` of `/info`); UID 0 is the launcher's only on a rootless daemon,
+  attested twice: by the daemon, and before any call to it by its own `uid_map` (one line for 0, mapped on a user of
+  the host that is not 0). The identity and the daemon agree, or it does not start: 0:0 on a rootless daemon, a user
+  and a group that are not 0 on a normal one.
 """
 import hashlib
 import json
@@ -127,7 +131,7 @@ class TestTheStartOfTheService(unittest.TestCase):
                 mock.patch.object(Recording, "_image_inspect", lambda self, ref: {"Architecture": "amd64"}), \
                 mock.patch.object(Recording, "identity", lambda self: {}), \
                 mock.patch.object(launcher, "bind", lambda path, uid: Server()), \
-                mock.patch.object(launcher.os, "geteuid", lambda: 1000), \
+                mock.patch.object(launcher.os, "geteuid", lambda: 1000), mock.patch.object(launcher.os, "getegid", lambda: 1000), \
                 mock.patch.object(launcher.Watch, "tick", lambda watch: first_tick(watch)):
             self.real_tick = real_tick
             status = launcher.serve(args, out=io.StringIO())
@@ -430,15 +434,23 @@ class TestHost(unittest.TestCase):
         fake = support.FakeDocker()
         self.assertEqual(launcher.daemon_of(fake, fake.version), support.DAEMON)
 
-    def test_cgroup_v1_and_rootless_are_refused(self):
+    def test_cgroup_v1_is_refused_and_a_rootless_daemon_is_said(self):
         for change, contains in (({"CgroupVersion": "1"}, "cgroup v1"), ({"CgroupVersion": None}, "cgroup v"),
-                                 ({"SecurityOptions": ["name=seccomp,profile=builtin", "name=rootless"]}, "rootless")):
+                                 ({"CgroupVersion": "1", "SecurityOptions": ROOTLESS_OPTIONS}, "cgroup v1")):
             fake = support.FakeDocker()
             fake.info.update(change)
             with self.assertRaises(launcher.Startup) as refused:
                 launcher.daemon_of(fake, fake.version)
             self.assertEqual(refused.exception.status, launcher.EXIT_HOST)
             self.assertIn(contains, refused.exception.detail)
+        fake = support.FakeDocker()
+        fake.info["SecurityOptions"] = ROOTLESS_OPTIONS
+        self.assertEqual(launcher.daemon_of(fake, fake.version), dict(support.DAEMON, apparmor="", rootless=True))
+        # only the exact element: a word that contains it is not one
+        for options in (["name=seccomp,profile=rootless"], ["name=rootlessness"], ["name=rootless,x"], ["rootless"]):
+            fake = support.FakeDocker()
+            fake.info["SecurityOptions"] = options
+            self.assertIs(launcher.daemon_of(fake, fake.version)["rootless"], False, options)
 
     def test_without_apparmor_no_profile_is_expected(self):
         fake = support.FakeDocker()
@@ -462,6 +474,80 @@ class TestHost(unittest.TestCase):
             os.symlink(good, Path(tmp) / "link")
             with self.assertRaises(launcher.Startup):
                 launcher.bind(str(Path(tmp) / "link" / "launcher.sock"), os.getuid())
+
+
+ROOTLESS_OPTIONS = ["name=seccomp,profile=builtin", "name=rootless", "name=cgroupns"]
+ROOTLESS_MAP = "         0       1000          1\n         1     100000      65536\n"
+IDENTITY_MAP = "         0          0 4294967295\n"
+
+
+class TestUserNamespace(unittest.TestCase):
+    """MFL060 (plan r2 §4.1-4.2; E-8): UID 0 only on a rootless daemon, attested by the daemon and by the map."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+
+    def map(self, name, text):
+        path = self.base / ("%s.map" % name)
+        path.write_text(text)
+        return path
+
+    def test_the_map_of_the_user_namespace(self):
+        self.assertEqual(launcher.UID_MAP, "/proc/self/uid_map")        # its own, never a setting
+        self.assertEqual(launcher.user_namespace_root(str(self.map("rootless", ROOTLESS_MAP))), (1000, ""))
+        self.assertEqual(launcher.user_namespace_root(str(self.map("short", "0 1001 1\n"))), (1001, ""))
+        for name, text in (("identity", IDENTITY_MAP), ("empty", ""), ("malformed", "0 1000\n"), ("letters", "a b c\n"),
+                           ("negative", "0 -1 1\n"), ("two-for-0", "0 1000 1\n0 100000 1\n"),
+                           ("zero-length", "0 1000 0\n1 100000 65536\n"), ("no-0", "1 100000 65536\n"),
+                           ("four-fields", "0 1000 1 1\n"), ("one-bad-line", ROOTLESS_MAP + "x\n"),
+                           ("not-ascii", "0 １000 1\n")):
+            with self.subTest(map=name):
+                host, reason = launcher.user_namespace_root(str(self.map(name, text)))
+                self.assertIsNone(host)
+                self.assertTrue(reason)
+        host, reason = launcher.user_namespace_root(str(self.base / "absent.map"))
+        self.assertIsNone(host)
+        self.assertTrue(reason)
+
+    def serve(self, euid, egid, options, map_text):
+        import argparse
+        import io
+        from unittest import mock
+        fake = support.FakeDocker()
+        fake.info["SecurityOptions"] = list(options)
+        path = self.map("uid", map_text) if map_text is not None else self.base / "absent.map"
+        args = argparse.Namespace(docker="/fake/docker.sock", socket="/nonexistent/launcher.sock", project=support.PROJECT,
+                                  service="launcher", work="/nonexistent/work", run="/nonexistent/run",
+                                  volume=["work=w", "run=r"], max=[], max_children=8)
+        with mock.patch.object(launcher, "Docker", lambda path: fake), mock.patch.object(launcher, "UID_MAP", str(path)), \
+                mock.patch.object(launcher.os, "geteuid", lambda: euid), mock.patch.object(launcher.os, "getegid", lambda: egid):
+            with self.assertRaises(launcher.Startup) as stopped:
+                launcher.serve(args, out=io.StringIO())
+        return stopped.exception, fake
+
+    def test_uid_0_without_the_map_of_a_rootless_daemon_is_refused_before_any_call(self):
+        for name, text in (("identity", IDENTITY_MAP), ("malformed", "0 1000\n"), ("two-for-0", "0 1000 1\n0 100000 1\n"),
+                           ("empty", ""), ("absent", None)):
+            with self.subTest(map=name):
+                stopped, fake = self.serve(0, 0, ROOTLESS_OPTIONS, text)
+                self.assertEqual(stopped.status, launcher.EXIT_HOST)
+                self.assertIn("uid_map", stopped.detail)
+                self.assertEqual(fake.calls, [])                       # the socket of the fake got nothing
+
+    def test_the_identity_and_the_daemon_agree_or_it_does_not_start(self):
+        normal = list(support.INFO["SecurityOptions"])
+        # EXIT_SELF: accepted, it went on to look for its own container (there is none in the fake)
+        for euid, egid, options, status in ((0, 0, ROOTLESS_OPTIONS, launcher.EXIT_SELF),
+                                            (1000, 1000, normal, launcher.EXIT_SELF),
+                                            (0, 1000, ROOTLESS_OPTIONS, launcher.EXIT_HOST),
+                                            (0, 0, normal, launcher.EXIT_HOST),
+                                            (1000, 1000, ROOTLESS_OPTIONS, launcher.EXIT_HOST),
+                                            (1000, 0, normal, launcher.EXIT_HOST)):
+            with self.subTest(euid=euid, egid=egid, rootless=options is ROOTLESS_OPTIONS):
+                stopped, _ = self.serve(euid, egid, options, ROOTLESS_MAP)
+                self.assertEqual(stopped.status, status, stopped.detail)
 
 
 if __name__ == "__main__":

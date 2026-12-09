@@ -8,15 +8,29 @@
 #
 # It runs as UID 0 with the capability CHOWN alone, without network and with a read-only root: the only container
 # of the product with a capability. CHOWN, CHMOD and STAT name the commands (the tests replace them).
+#
+# UID 0 (MFL060, plan r2 §4.2): on a normal daemon UID 0 of a container is the root of the host, and the volumes are
+# never given to it, nor to GID 0. On a rootless daemon UID 0 of a container is the user of the host, and the
+# services run as 0:0: the volumes go to 0:0 only when the user namespace of this container is the one of a rootless
+# daemon, read from its own map (one line for 0, mapped on a user of the host that is not 0; every line three
+# numbers with a length that is not 0). Any other map, or none, is refused, without a fallback. MDF_TEST_UID_MAP
+# names another map for the tests alone: compose gives `init` no environment.
 set -eu
 [ "$#" -ge 2 ] || { echo "usage: init-volumes.sh UID GID DIR..." >&2; exit 2; }
 uid=$1 gid=$2
 shift 2
+: "${CHOWN:=chown}" "${CHMOD:=chmod}" "${STAT:=stat}" "${MDF_TEST_UID_MAP:=/proc/self/uid_map}"
 for number in "$uid" "$gid"; do
-  case "$number" in ""|*[!0-9]*) echo "init: UID and GID are numbers" >&2; exit 2 ;; esac
+  # decimal, without a leading 0: one spelling for each identity
+  case "$number" in ""|*[!0-9]*|0?*) echo "init: UID and GID are numbers, without a leading 0" >&2; exit 2 ;; esac
 done
-[ "$uid" != 0 ] || { echo "init: the volumes are never given to UID 0" >&2; exit 2; }
-: "${CHOWN:=chown}" "${CHMOD:=chmod}" "${STAT:=stat}"
+if [ "$uid" = 0 ] || [ "$gid" = 0 ]; then
+  [ "$uid:$gid" = 0:0 ] || { echo "init: UID 0 and GID 0 only together, as the user of a rootless daemon (given $uid:$gid)" >&2; exit 2; }
+  awk 'NF != 3 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || $3 == 0 { bad = 1 }
+       $1 == 0 { zero++; host = $2 }
+       END { exit !(NR > 0 && !bad && zero == 1 && host > 0) }' "$MDF_TEST_UID_MAP" 2> /dev/null \
+    || { echo "init: the volumes go to UID 0 only in the user namespace of a rootless daemon, and $MDF_TEST_UID_MAP is not its map" >&2; exit 2; }
+fi
 for dir in "$@"; do
   if [ -L "$dir" ] || [ ! -d "$dir" ]; then echo "init: not a directory: $dir" >&2; exit 1; fi
   state=$($STAT -c '%u %g %a' "$dir")

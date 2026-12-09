@@ -169,6 +169,12 @@ services:
         bind:
           create_host_path: false
       - type: bind
+        source: ./docker/nginx/nginx.conf
+        target: /etc/nginx/nginx.conf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
         source: ${MDF_COMPOSE_SERVER_TLS:?run through make}
         target: /etc/mdf/tls
         read_only: true

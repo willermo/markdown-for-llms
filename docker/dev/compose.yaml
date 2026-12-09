@@ -9,13 +9,17 @@
 #   launcher   the one process with the Docker socket (markdown_for_llms/launcher.py): the user of the host, the
 #              GID of the socket as its only extra group, no network, no capability, a read-only root; it sees
 #              the work and run volumes read-only. `restart: "no"`: the tests kill it and need it to stay down.
+#              On a rootless daemon (MFL060) the user of the host is 0:0 of its namespace, and the group 0 its own
+#              (`docker_identity`); so are the other services.
 #   suite      the test driver (image `dev`): pytest on tests/container with the working copy mounted read-only
 #              at its own path. It is a client of the launcher like the worker will be (the launcher's socket,
 #              the work and run volumes), and it ALSO mounts the Docker socket, which no service of the product
 #              but the launcher ever does: the tests stop and start the launcher, read what Docker really
 #              created and record it. It is a development tool, not a part of the product.
 #   no-socket, no-group   two launchers that must refuse to start: a Docker socket that does not exist, and the
-#              real socket without its group (the access check of the launcher, with the real identity).
+#              real socket as a user that is neither its owner nor in its group (the access check of the launcher):
+#              MDF_COMPOSE_FAULT_USER, the user of the host without the group on a normal daemon, 65534:65534 on a
+#              rootless one, where the launcher holds the socket as its owner (MFL060).
 #   check      the full check (`make check`): scripts/full-check.sh on a clone of HEAD mounted at /check/src, the
 #              evidence mounted inside the clone, in a container with the FIXED NAME `mdf-full-check`: Docker admits
 #              one, so one full check runs at a time on a daemon. No network, a memory cap without swap, no
@@ -183,6 +187,7 @@ services:
   no-group:
     <<: *launcher
     profiles: [faults]
+    user: "${MDF_COMPOSE_FAULT_USER:?run through make}"
     group_add: []
     command: ["/opt/mdf/venv/bin/python", "-I", "-B", "-m", "markdown_for_llms.launcher", "check", "--docker=/run/docker.sock"]
     volumes:

@@ -12,12 +12,16 @@
 #      that is not a regular file or a file of another user are refused here, before anything is mounted. It never
 #      changes a mode (`make up` does): a file with another mode is mounted, and the CLI answers with the closed
 #      code of the route that needs a key;
-#   3. checks that the launcher of the product runs: the engine starts its children only through it. Without it
+#   3. checks that the Docker daemon in use is the one the archive and the state of the checkout are bound to
+#      (state/docker-daemon, MFL060): on another one every command stops, `--help` and the administrative ones
+#      included, with `isolation_unavailable`, exit 1 and the way out (`make bind-daemon`). So does a daemon in use
+#      that cannot be read or used; a setting of the checkout that is not valid gives `invalid_setting`;
+#   4. checks that the launcher of the product runs: the engine starts its children only through it. Without it
 #      the answer is `isolation_unavailable` and exit 1: nothing is started for you, and nothing runs on the host.
 #      Two commands are the exception, `mdf configure` and `mdf downgrade-storage`: they change the archive itself
 #      and need every service that holds it stopped (`make down`), the launcher with them; they convert nothing
 #      and start no child of the engine, so they run without it;
-#   4. runs `mdf ...` in the `cli` service, as you, with the current directory mounted at its own path: the paths
+#   5. runs `mdf ...` in the `cli` service, as you, with the current directory mounted at its own path: the paths
 #      under it work as they are, and the files written there are yours. That mount is of the CLI alone, never of
 #      a child of the engine.
 #
@@ -29,6 +33,10 @@ set -eu
 fail() {    # CODE STATUS MESSAGE: one JSON line on stderr, as the CLI answers
   printf '{"error": "%s", "code": "%s"}\n' "$3" "$1" >&2
   exit "$2"
+}
+
+one_line() {    # TEXT: a reason for the MESSAGE of fail, without quotes, backslashes or line ends (E-6)
+  printf '%s' "$1" | tr '\n' ' ' | tr -d '\000-\037"\\' | sed 's/ *$//'
 }
 
 self=$0
@@ -74,7 +82,21 @@ if [ -n "$keys" ]; then
   esac
 fi
 
-compose_environment ./.env || exit 1
+# The identity of the daemon in use and the settings of compose, exported in this shell: a subshell would lose them.
+# A failure is one JSON line too (CNB-1): status 1 is the Docker daemon in use, 2 the directory or a setting of the
+# checkout. Its reason is read by a second call in a subshell, on that path alone.
+mdf_status=0
+compose_environment ./.env 2> /dev/null || mdf_status=$?
+if [ "$mdf_status" != 0 ]; then
+  mdf_reason=$(compose_environment ./.env 2>&1 > /dev/null) || :
+  case "$mdf_status" in
+    2) mdf_code=invalid_setting; mdf_what="the checkout is not valid" ;;
+    *) mdf_code=isolation_unavailable; mdf_what="the Docker daemon in use cannot be used" ;;
+  esac
+  fail "$mdf_code" 1 "$(one_line "${mdf_reason:-$mdf_what}")"
+fi
+# the daemon of the archive: its reason on the one JSON line (E-6)
+mdf_reason=$(daemon_binding check 2>&1) || fail isolation_unavailable 1 "$(one_line "$mdf_reason")"
 # `--progress quiet`: compose says nothing of the container it creates; stdout and stderr are those of `mdf`
 compose="docker compose --progress quiet --env-file /dev/null --profile tools"
 

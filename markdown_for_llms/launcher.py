@@ -32,7 +32,8 @@ Mounts are DERIVED from kind and name (`mounts_of`), never named by the request:
 the call in the work volume, each with its own target and mode, the socket directory of the attempt in the run
 volume, and the read-only volumes of the kind. The finished body is checked again before the creation (`check_body`:
 no root of a call, no ancestor, no other call, nothing below a role, no overlap, no target twice, no `..`, UID 0
-only for the regeneration of the manifest, no writable mount for `manifest`), and every component of every source in
+only as `0:0`, for the regeneration of the manifest or, on a rootless daemon, for a launcher that is 0:0 of its
+namespace itself (MFL060), no writable mount for `manifest`), and every component of every source in
 the work and run volumes with `lstat` (`check_folders`: real directories of the configured user, no link, distinct
 inodes). Docker then resolves each subpath inside its volume: the second defence, which guards the boundary of the
 volume, not that of the call.
@@ -77,6 +78,15 @@ exits with a closed diagnosis that names the endpoint, the error (ENOENT, EACCES
 effective UID and GIDs. There is no fallback and no capability. Then it finds its own container: exactly one, running,
 with the compose labels of its project and service and an ID that starts with its hostname.
 
+UID 0 (MFL060, plan r2 §4; E-8). On a normal daemon UID 0 of a container is the root of the host: the launcher never
+runs as UID or GID 0 there. On a rootless daemon UID 0 of a container is UID 0 of the user namespace of the daemon,
+which is the user of the host: there the services run as 0:0, the launcher with them, and so do the children. Two
+attestations, both needed, and never the environment: before any call to Docker, its own `uid_map` (exactly one line
+for 0, mapped on a user of the host that is not 0: `user_namespace_root`); then the daemon itself, the exact element
+`name=rootless` of the security options of `/info` (`daemon_of`, said in `hello` as `docker.rootless`). The identity
+and the daemon agree, or it does not start: 0:0 on a rootless daemon, a user and a group that are not 0 on a normal
+one.
+
 Who reaches the socket (the same user) can start only the admitted commands of the two images, without network or
 capabilities, on the volumes of the project only, and stop only the children of the project. Who compromises the
 launcher has the daemon: that is the declared boundary. Standard library only; its configuration comes from its
@@ -120,6 +130,7 @@ SHM_BYTES = 64 * MIB
 ARGV_LIMIT = 4096                       # arguments of a command
 VALUE_LIMIT = 4096                      # bytes of one variable
 CANDIDATE_TAG = toolchain.REPOSITORY + ":candidate"
+UID_MAP = "/proc/self/uid_map"          # the user namespace of this process (MFL060): its own, never a setting
 EXITED_SECONDS = 600.0                  # a child that exited is removed after this
 REMOVE_SECONDS = 20.0                   # how long `remove` waits for Docker to confirm
 WATCH_SECONDS = 1.0
@@ -511,7 +522,11 @@ def check_body(body, kind, name, prefix, user, mounts, config):
     check_mounts(mounts, name, prefix)
     host = body["HostConfig"]
     root = body["User"] == "0:0" or body["User"].split(":")[0] in ("0", "root", "")
-    if root and not (kind == "manifest" and body["Cmd"] == containers.MANIFEST_REGENERATE and user == "root"):
+    # UID 0 only as 0:0 (E-8): for the regeneration of the manifest, or on a rootless daemon, where it is the user of
+    # the host, with a launcher that is 0:0 of its namespace itself (MFL060)
+    regeneration = kind == "manifest" and body["Cmd"] == containers.MANIFEST_REGENERATE and user == "root"
+    namespace = config.daemon.get("rootless") is True and config.uid == 0 and config.gid == 0
+    if root and not (body["User"] == "0:0" and (regeneration or namespace)):
         raise invalid("UID 0 outside the regeneration of the manifest")
     if kind == "manifest" and any(not m["ReadOnly"] for m in host["Mounts"]):
         raise invalid("a writable volume for manifest")
@@ -1176,8 +1191,39 @@ def find_self(docker, project, service, hostname):
     return found
 
 
+def user_namespace_root(path=UID_MAP):
+    """(the user of the host, "") when UID 0 of this process is a user of the host that is not root, as in the user
+    namespace of a rootless daemon: every line of the map is three numbers in ASCII, the third (the length) not 0,
+    and exactly one line maps 0, on a UID of the host that is not 0. Otherwise (None, the reason): a map that cannot
+    be read, empty, malformed, with 0 twice or mapped on the root of the host (the namespace of the host). No fallback."""
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(65536)
+    except OSError as exc:
+        return None, "%s cannot be read (%s)" % (path, errno.errorcode.get(exc.errno, exc.errno))
+    try:
+        lines = raw.decode("ascii").splitlines()
+    except UnicodeDecodeError:
+        return None, "%s is not ASCII" % path
+    if not lines:
+        return None, "%s is empty" % path
+    hosts = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) != 3 or not all(re.fullmatch(r"[0-9]+", field) for field in fields) or int(fields[2]) == 0:
+            return None, "%s has a line that is not three numbers with a length: %r" % (path, line[:80])
+        if int(fields[0]) == 0:
+            hosts.append(int(fields[1]))
+    if len(hosts) != 1:
+        return None, "%s maps UID 0 %d times" % (path, len(hosts))
+    if hosts[0] == 0:
+        return None, "%s maps UID 0 on the root of the host: not the user namespace of a rootless daemon" % path
+    return hosts[0], ""
+
+
 def daemon_of(docker, version):
-    """What the launcher needs of the daemon, with the requirements of the host: cgroup v2, not rootless."""
+    """What the launcher needs of the daemon, with the requirements of the host: cgroup v2. A rootless daemon is said
+    (`rootless`), only with the exact element `name=rootless` of its security options (MFL060)."""
     try:
         status, data = docker.call("GET", "/info")
     except DockerUnreachable as exc:
@@ -1188,11 +1234,10 @@ def daemon_of(docker, version):
     options = [str(o) for o in info.get("SecurityOptions") or []]
     if str(info.get("CgroupVersion")) != "2":
         raise Startup(EXIT_HOST, "cgroup v%s: the children need cgroup v2" % info.get("CgroupVersion"))
-    if any("rootless" in o for o in options):
-        raise Startup(EXIT_HOST, "rootless Docker is not supported")
     return {"version": version.get("Version"), "api": version.get("ApiVersion"), "runtime": info.get("DefaultRuntime"),
             "apparmor": "docker-default" if any(o.startswith("name=apparmor") for o in options) else "",
-            "architecture": info.get("Architecture"), "cgroup_driver": info.get("CgroupDriver")}
+            "architecture": info.get("Architecture"), "cgroup_driver": info.get("CgroupDriver"),
+            "rootless": "name=rootless" in options}
 
 
 def bind(path, uid):
@@ -1246,12 +1291,20 @@ def serve_connection(launcher, conn, done=None):
 def serve(args, out=sys.stderr):
     uid, gid = os.geteuid(), os.getegid()
     if uid == 0:
-        raise Startup(EXIT_HOST, "the launcher never runs as UID 0")
+        # UID 0 is the user of the host only in the user namespace of a rootless daemon: its map, before any call
+        host, reason = user_namespace_root(UID_MAP)
+        if host is None:
+            raise Startup(EXIT_HOST, "the launcher runs as UID 0 only in the user namespace of a rootless daemon "
+                                     "(its uid_map): " + reason)
     docker = Docker(args.docker)
     access = check_access(docker)
     if not access.ok:
         raise Startup(EXIT_ACCESS, access.detail)
     daemon = daemon_of(docker, access.version)
+    if daemon["rootless"] and (uid, gid) != (0, 0):
+        raise Startup(EXIT_HOST, "a rootless daemon: the launcher runs as 0:0 of its user namespace, not as %d:%d" % (uid, gid))
+    if not daemon["rootless"] and (uid == 0 or gid == 0):
+        raise Startup(EXIT_HOST, "a normal daemon: the launcher never runs as UID or GID 0 (%d:%d)" % (uid, gid))
     own = find_self(docker, args.project, args.service, socket.gethostname())
     launcher = Launcher(docker, Config(args.project, uid, gid, {}, {}))
     image = launcher._image_inspect(own["Image"])

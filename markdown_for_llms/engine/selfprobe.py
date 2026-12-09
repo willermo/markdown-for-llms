@@ -192,15 +192,16 @@ def _report():
     }
 
 
-def verdict(report, uid, payload_sha256=None):
+def verdict(report, uid, payload_sha256=None, rootless=False):
     """What the report of the `container` probe shows that a child must not show; empty when the child is
     isolated as the launcher builds it: no network (only `lo`, nothing reachable), a read-only root, no Docker
-    socket, a scratch it can write, the user of the caller (never 0), no capability, no new privileges, seccomp
-    in filter mode, no terminal, nothing written under `/in`, `/ctl` and `/usr`, and, with `payload_sha256`, the
-    code of the caller."""
+    socket, a scratch it can write, the user of the caller (never 0 on a normal daemon, where it is the root of the
+    host; on a rootless daemon, `rootless=True` and nothing else, UID 0 of its namespace is the user of the host:
+    MFL060), no capability, no new privileges, seccomp in filter mode, no terminal, nothing written under `/in`,
+    `/ctl` and `/usr`, and, with `payload_sha256`, the code of the caller."""
     failed = [name for name in ("loopback_refused", "dns_failed", "root_read_only", "docker_socket_absent", "scratch_writable")
               if report.get(name) is not True]
-    if report.get("uid") != uid or report.get("uid") == 0:
+    if report.get("uid") != uid or (report.get("uid") == 0 and rootless is not True):
         failed.append("uid")
     if not str(report.get("cap_eff") or "x").strip("0") == "":
         failed.append("cap_eff")

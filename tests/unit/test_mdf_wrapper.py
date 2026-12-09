@@ -13,8 +13,14 @@ J.5.3, J.6; E-2), against a `docker` that is not there.
 - Exit codes are those of `mdf`; 127 when Docker or the checkout is missing.
 - The installed file runs `bin/mdf` of the checkout it was installed from, and says so when that checkout was
   moved or removed (E-2).
+- MFL060 (plan r2 §3.2, §7.5; E-6): the user of the container is the identity of the daemon in use (`docker_identity`:
+  the user of the host on a normal daemon, `0:0` on a rootless one), and every command, `--help` and the two of the
+  archive included, runs only on the Docker daemon the archive is bound to: on another one, or without a binding,
+  the answer is one valid JSON line with `isolation_unavailable`, before any `compose run`. So is it (CNB-1) when the
+  daemon in use cannot be read or used, and with `invalid_setting` when a setting of the checkout is not valid.
 
-The script runs for real, in a synthetic checkout, with `docker` replaced by a recorder.
+The script runs for real, in a synthetic checkout, with `docker` replaced by a recorder and the user of the host
+given by `fake_host` (E-7): the same answers on a host and in a container of a rootless daemon.
 """
 import json
 import os
@@ -25,18 +31,34 @@ import subprocess
 import tempfile
 import unittest
 
+import fake_host
+
 ROOT = Path(__file__).resolve().parents[2]
+DAEMON_ID = "11111111-2222-4333-8444-555555555555"                      # synthetic IDs of two daemons
+OTHER_ID = "66666666-7777-4888-9999-aaaaaaaaaaaa"
+ROOTLESS = '["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]'
+# FAKE_INFO_FAILS: an access denied as a real daemon gives it, on every `docker info`; FAKE_ID_FAILS: on the ID alone;
+# FAKE_CONTEXT_FAILS: the CLI of Docker that does not answer
 DOCKER = r'''#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_LOG"
+denied() { echo "permission denied while trying to connect to the docker API at unix://$FAKE_SOCKET" >&2; exit 1; }
 case "$*" in
-  "context inspect"*) echo "unix://$FAKE_SOCKET" ;;
+  "context inspect"*) [ -z "${FAKE_CONTEXT_FAILS:-}" ] || exit 1; echo "unix://$FAKE_SOCKET" ;;
+  "context show") echo rootless ;;
+  "info --format {{json .SecurityOptions}}")
+    [ -z "${FAKE_INFO_FAILS:-}" ] || denied
+    echo "${FAKE_OPTIONS:-[\"name=seccomp,profile=builtin\"]}" ;;
+  "info --format {{.ID}}")
+    [ -z "${FAKE_ID_FAILS:-}${FAKE_INFO_FAILS:-}" ] || denied
+    echo "${FAKE_DAEMON_ID:-@DAEMON_ID@}" ;;
   *" ps --status running -q launcher") [ "${FAKE_NO_LAUNCHER:-}" = 1 ] || echo "launcher-container" ;;
   *" run --rm "*) echo "ran in $(pwd)"; exit "${FAKE_EXIT:-0}" ;;
 esac
 exit 0
 '''
+DOCKER = DOCKER.replace("@DAEMON_ID@", DAEMON_ID)
 SETTINGS = "--env-file=/run/mdf/settings/settings.env"
-UID, GID = os.getuid(), os.getgid()
+UID, GID = fake_host.FAKE_UID, fake_host.FAKE_GID                       # the user of the host (fake_host), not the process
 
 
 class Base(unittest.TestCase):
@@ -58,6 +80,8 @@ class Base(unittest.TestCase):
         self.tools.mkdir()
         (self.tools / "docker").write_text(DOCKER)
         (self.tools / "docker").chmod(0o755)
+        host = fake_host.install(self.tools)
+        self.bind(DAEMON_ID)                                                    # the archive of the checkout, bound
         self.log = self.base / "docker.log"
         self.socket = self.base / "docker.sock"
         server = socket.socket(socket.AF_UNIX)
@@ -66,7 +90,18 @@ class Base(unittest.TestCase):
         self.work = self.base / "my documents"
         self.work.mkdir()
         self.env = {"PATH": "%s:%s" % (self.tools, os.environ.get("PATH", "/usr/bin:/bin")), "HOME": str(self.base),
-                    "FAKE_LOG": str(self.log), "FAKE_SOCKET": str(self.socket)}
+                    "FAKE_LOG": str(self.log), "FAKE_SOCKET": str(self.socket), **host}
+
+    def bind(self, ident, text=None):
+        """`state/docker-daemon` of the checkout, as `make up` writes it (MFL060, plan r2 §7.2)."""
+        state = self.top / "state"
+        state.mkdir(mode=0o700, exist_ok=True)
+        path = state / "docker-daemon"
+        path.write_text(text if text is not None else
+                        "# The Docker daemon of this archive and state: `make bind-daemon` moves them to another one.\n"
+                        "id=%s\ncontext=rootless\nendpoint=unix:///run/user/1000/docker.sock\nbound=2026-12-09T10:00:00Z\n"
+                        % ident)
+        path.chmod(0o600)
 
     def mdf(self, *args, program=None, cwd=None, **env):
         done = subprocess.run([str(program or self.top / "bin" / "mdf"), *args], cwd=cwd or self.work,
@@ -222,6 +257,82 @@ class WrapperTests(Base):
         done, calls = self.mdf("routes", program=elsewhere / "mdf")
         self.assertEqual((done.returncode, done.stdout.strip()), (0, "ran in %s" % self.top))
         self.run_call(calls)
+
+
+class DaemonTests(Base):
+    """MFL060: the identity of the daemon in use and the binding of the archive (plan r2 §3.2, §7.5; E-6)."""
+
+    def test_the_user_of_the_container_on_a_rootless_daemon(self):
+        done, calls = self.mdf("routes", FAKE_OPTIONS=ROOTLESS)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertIn(" run --rm -T --no-deps --user 0:0 -v ", self.run_call(calls))
+
+    def refused(self, *args, code="isolation_unavailable", **env):
+        done, calls = self.mdf(*args, **env)
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertEqual(len(done.stderr.splitlines()), 1, done.stderr)   # one line: nothing before the JSON
+        answer = json.loads(done.stderr)
+        self.assertEqual((sorted(answer), answer["code"]), (["code", "error"], code))
+        self.assertFalse([call for call in calls if " run " in call or " up" in call or " start" in call])
+        return answer["error"]
+
+    def test_every_command_on_another_daemon_is_refused_before_any_run(self):
+        self.bind(OTHER_ID)
+        for command in (("--help",), ("-h",), ("--version",), (), ("configure", "--storage-mib", "30000"),
+                        ("downgrade-storage", "--to-schema", "4"), ("convert", "a.pdf", "--out", "o"), ("routes",)):
+            with self.subTest(command=" ".join(command)):
+                error = self.refused(*command)
+                for text in (OTHER_ID, DAEMON_ID, "make bind-daemon CONFIRM=%s" % OTHER_ID):
+                    self.assertIn(text, error)
+
+    def test_every_reading_that_is_not_certain_is_refused(self):
+        cases = ({"FAKE_ID_FAILS": "1"}, {"FAKE_DAEMON_ID": "a b"})
+        for env in cases:
+            with self.subTest(env=env):
+                self.refused("--help", **env)
+        # a file of the binding that is not one, or none at all: the same answer, one line of valid JSON
+        for text in ('id=%s\ncontext=ro"ot\\less\n' % OTHER_ID, "id=%s\nid=%s\n" % (DAEMON_ID, DAEMON_ID), "\x01\n"):
+            with self.subTest(text=text):
+                self.bind(DAEMON_ID, text=text)
+                self.refused("configure", "--storage-mib", "30000")
+        (self.top / "state" / "docker-daemon").unlink()
+        self.assertIn("make bind-daemon", self.refused("--version"))
+
+    COMMANDS = (("--help",), ("convert", "a.pdf", "--out", "o"))
+
+    def test_a_daemon_in_use_that_cannot_be_used_is_one_json_line_too(self):
+        """CNB-1 (review of the diff): the identity of the daemon in use (`compose_environment`, `docker_identity`)
+        is read before the binding. An access denied on every `docker info`, as a real daemon that refuses the user
+        gives it; the socket of the context missing, as with the daemon stopped; the CLI of Docker that does not
+        answer; the root of the host: one valid JSON line with `isolation_unavailable` and the reason, before any
+        `compose run`, for `--help` as for a conversion."""
+        cases = {"access denied": ({"FAKE_INFO_FAILS": "1"}, ("permission denied", "security options")),
+                 "socket missing": ({"FAKE_SOCKET": str(self.base / "stopped.sock")}, ("does not exist",)),
+                 "no answer": ({"FAKE_CONTEXT_FAILS": "1"}, ("Docker does not answer",)),
+                 "root": ({"FAKE_HOST_UID": "0"}, ("not as root",))}
+        for name, (env, reasons) in cases.items():
+            for command in self.COMMANDS:
+                with self.subTest(case=name, command=command[0]):
+                    error = self.refused(*command, **env)
+                    for reason in reasons:
+                        self.assertIn(reason, error)
+
+    def test_a_setting_of_the_checkout_that_is_not_valid_is_one_json_line_with_invalid_setting(self):
+        """CNB-1: the other refusals of `compose_environment` are of the checkout, not of Docker: a value of the env
+        file that must be a number, or a directory whose name gives no name of a compose project. Their code is the
+        one the CLI gives to a setting that is not valid."""
+        for text, name in (("MDF_PORT=23465x\n", "MDF_PORT"), ("MDF_UPLOAD_MIB=lots\n", "MDF_UPLOAD_MIB")):
+            self.env_file.write_text(text)
+            for command in self.COMMANDS:
+                with self.subTest(setting=name, command=command[0]):
+                    self.assertIn(name, self.refused(*command, code="invalid_setting"))
+        self.env_file.write_text("MDF_PORT=23465\n")
+        odd = self.base / "__"                                                  # a checkout named only `__`
+        shutil.copytree(self.top, odd)
+        for command in self.COMMANDS:
+            with self.subTest(checkout=odd.name, command=command[0]):
+                self.assertIn("no name of a compose project",
+                              self.refused(*command, code="invalid_setting", program=odd / "bin" / "mdf"))
 
 
 class InstallTests(Base):

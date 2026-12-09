@@ -7,6 +7,12 @@ first (`chown 0:0`), given its mode by its owner, and handed over. Never below t
 
 An ordinary user cannot run the three commands: recorders stand for them (`CHOWN`, `CHMOD`), and `STAT` for the
 state the service reads. The real run, as UID 0 with CHOWN alone, is `make up` twice in a row.
+
+MFL060 (plan r2 §4.2): the volumes go to UID 0 only on a rootless daemon, where UID 0 of the container is the user of
+the host. The script reads its own `uid_map` (`MDF_TEST_UID_MAP` names another file, for the tests alone): one line
+for 0, mapped on a user of the host that is not 0, every line three numbers with a range that is not empty. Any
+other map, or none, is refused, without a fallback. The map files of the tests are those of the review
+(scratch-review-plan-r2-sol/*.map of the run), written here.
 """
 import os
 from pathlib import Path
@@ -17,6 +23,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "docker" / "app" / "init-volumes.sh"
 RECORDER = '#!/bin/sh\nprintf \'%s %s\\n\' "$(basename "$0")" "$*" >> "$CALLS"\n'
+# the maps of /proc/self/uid_map: the rootless daemon of the host (plan r2 App. B, leading spaces as the kernel writes
+# them) and the initial user namespace of a normal daemon
+ROOTLESS_MAP = "         0       1000          1\n         1     100000      65536\n"
+IDENTITY_MAP = "         0          0 4294967295\n"
 STAT = '#!/bin/sh\n# stat -c FORMAT DIR: the state the test gives, per directory\ncat "$3/.state"\n'
 
 
@@ -31,8 +41,15 @@ class InitVolumesTests(unittest.TestCase):
             (bin_dir / name).write_text(text)
             (bin_dir / name).chmod(0o755)
         self.calls = self.base / "calls"
+        # a normal daemon unless a test says otherwise, wherever the suite runs (MFL060)
         self.env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CALLS": str(self.calls),
-                    "CHOWN": str(bin_dir / "chown"), "CHMOD": str(bin_dir / "chmod"), "STAT": str(bin_dir / "stat")}
+                    "CHOWN": str(bin_dir / "chown"), "CHMOD": str(bin_dir / "chmod"), "STAT": str(bin_dir / "stat"),
+                    "MDF_TEST_UID_MAP": str(self.map("identity", IDENTITY_MAP))}
+
+    def map(self, name, text):
+        path = self.base / ("%s.map" % name)
+        path.write_text(text)
+        return path
 
     def volume(self, name, state):
         path = self.base / name
@@ -90,13 +107,49 @@ class InitVolumesTests(unittest.TestCase):
         self.assertEqual((status, calls), (1, []))
 
     def test_the_identity_is_two_numbers_and_never_root(self):
+        """On a normal daemon (the identity map): never UID 0 nor GID 0; never a number with a leading 0."""
         work = self.volume("work", "0 0 755")
-        for uid, gid in (("0", "0"), ("user", "1000"), ("1000", ""), ("1000", "10x")):
+        for uid, gid in (("0", "0"), ("user", "1000"), ("1000", ""), ("1000", "10x"), ("1000", "0"), ("0", "1000"),
+                         ("00", "00"), ("01000", "1000")):
             with self.subTest(uid=uid, gid=gid):
                 self.calls.unlink(missing_ok=True)
                 status, _, _, calls = self.run_init(uid, gid, work)
                 self.assertEqual((status, calls), (2, []))
         self.assertEqual(self.run_init()[0], 2)
+
+    def test_uid_0_only_in_the_user_namespace_of_a_rootless_daemon(self):
+        """Plan r2 §4.2: a map that is not certain is refused, and 0:0 only together."""
+        work = self.volume("work", "0 0 755")
+        refused = {"identity": IDENTITY_MAP, "empty": "", "malformed": "0 1000\n",
+                   "letters": "a b c\n", "four fields": "0 1000 1 1\n", "negative": "0 -1 1\n",
+                   "two lines for 0": "0 1000 1\n0 100000 1\n", "zero-length range": "0 1000 0\n1 100000 65536\n",
+                   "one bad line": ROOTLESS_MAP + "x\n", "no line for 0": "1 100000 65536\n"}
+        cases = [(name, str(self.map(name.replace(" ", "-"), text))) for name, text in refused.items()]
+        cases.append(("absent", str(self.base / "absent.map")))
+        for name, path in cases:
+            with self.subTest(map=name):
+                self.calls.unlink(missing_ok=True)
+                status, _, err, calls = self.run_init(0, 0, work, env=dict(self.env, MDF_TEST_UID_MAP=path))
+                self.assertEqual((status, calls), (2, []))
+                self.assertIn("rootless", err)
+        rootless = dict(self.env, MDF_TEST_UID_MAP=str(self.map("rootless", ROOTLESS_MAP)))
+        for uid, gid in (("0", "1000"), ("1000", "0")):                 # 0 only together
+            with self.subTest(uid=uid, gid=gid):
+                self.calls.unlink(missing_ok=True)
+                self.assertEqual(self.run_init(uid, gid, work, env=rootless)[::3], (2, []))
+        self.calls.unlink(missing_ok=True)
+        status, out, err, calls = self.run_init(0, 0, work, env=rootless)
+        self.assertEqual((status, err), (0, ""))
+        self.assertEqual(calls, ["chown 0:0 %s" % work, "chmod 0700 %s" % work, "chown 0:0 %s" % work])
+        right = self.volume("right", "0 0 700")
+        self.calls.unlink(missing_ok=True)
+        self.assertEqual(self.run_init(0, 0, right, env=rootless)[::3], (0, []))
+        # the user of the host is given as before, whatever the map (a normal daemon, or none readable)
+        for path in (rootless["MDF_TEST_UID_MAP"], self.env["MDF_TEST_UID_MAP"], str(self.base / "absent.map")):
+            with self.subTest(uid=1000, map=path):
+                self.calls.unlink(missing_ok=True)
+                status, _, _, calls = self.run_init(1000, 1000, work, env=dict(self.env, MDF_TEST_UID_MAP=path))
+                self.assertEqual((status, calls[-1]), (0, "chown 1000:1000 %s" % work))
 
     def test_the_real_commands_on_a_root_that_is_right_run_without_any_privilege(self):
         """With the real `stat`, on a directory of this user with mode 0700: nothing to do, so nothing can fail."""

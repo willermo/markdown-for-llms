@@ -19,6 +19,12 @@ What must hold, whatever else changes in the files:
 MFL051 B: the profile `gpu` (the local GPU: vLLM without network behind the front, on a socket of mdf-run) and
 compose.server.yaml (the remote server: a project of its own, TLS on one port of an address that is not the loopback,
 the GPU on an internal network, the keys as private files); `compose-gpu.json`, `compose-server.json`.
+
+MFL060 (plan r2 §3.2, §4.2, §4.3, §9): the user of the services is the pair `docker_identity` gives on the daemon in
+use (the user of the host on a normal daemon, `0:0` on a rootless one), read from the loaded configuration (the
+arguments of `init`), never from the process that runs the suite; `init` alone is `0:0` when the pair is not; nginx
+gets `docker/nginx/nginx.conf` read-only (`user root root;`); `init` has no environment, which could name another
+`uid_map`; the faults profile of the suite has its own user (`MDF_COMPOSE_FAULT_USER`).
 """
 import json
 import os
@@ -29,7 +35,6 @@ import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-UID, GID = str(os.getuid()), str(os.getgid())
 KEY_NAME = re.compile(r"(_KEY|_SECRET|_TOKEN|_TOKEN_ID|_BEARER|PASSWORD)$")
 ASK = ('. scripts/env-preflight.sh && compose_environment /nonexistent/.env && '
        'docker compose --env-file /dev/null %s --profile tools config --format json')
@@ -58,11 +63,36 @@ def mounts(service, kind=None):
     return [v for v in service.get("volumes", []) if kind is None or v["type"] == kind]
 
 
+def pair(config):
+    """The user of the services, as compose got it: the first two arguments of `init` (MFL060)."""
+    uid, gid = config["services"]["init"]["command"][:2]
+    assert uid.isdigit() and gid.isdigit(), (uid, gid)
+    return uid, gid
+
+
+def users_hold(case, services, uid, gid):
+    """Every service as the pair; `init` as 0:0; and `init` the only 0:0 when the pair is not."""
+    for name, s in services.items():
+        with case.subTest(service=name):
+            case.assertEqual(s["user"], "0:0" if name == "init" else "%s:%s" % (uid, gid))
+    if (uid, gid) != ("0", "0"):
+        case.assertEqual([name for name, s in services.items() if s["user"] == "0:0"], ["init"])
+
+
+def nginx_conf(case, service):
+    """docker/nginx/nginx.conf of the checkout, read-only over the one of the image, never made by Docker."""
+    conf, = [v for v in mounts(service, "bind") if v["target"] == "/etc/nginx/nginx.conf"]
+    case.assertTrue(conf["source"].endswith("/docker/nginx/nginx.conf"), conf["source"])
+    case.assertIs(conf.get("read_only"), True)
+    case.assertIs(conf["bind"]["create_host_path"], False)
+
+
 class ProductComposeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.config = load("compose-product.json", "")
         cls.services = cls.config["services"]
+        cls.uid, cls.gid = pair(cls.config)
 
     def test_the_services_of_the_product(self):
         self.assertEqual(sorted(self.services), ["api", "bench", "cli", "config", "drivers", "init", "launcher", "nginx",
@@ -118,7 +148,7 @@ class ProductComposeTests(unittest.TestCase):
                    or "docker.sock" in str(v.get("source"))]
         self.assertEqual(holders, ["launcher"])
         launcher = self.services["launcher"]
-        self.assertEqual((launcher["user"], launcher.get("network_mode")), ("%s:%s" % (UID, GID), "none"))
+        self.assertEqual((launcher["user"], launcher.get("network_mode")), ("%s:%s" % (self.uid, self.gid), "none"))
         self.assertEqual(len(launcher["group_add"]), 1)                              # the group of the socket, nothing else
         self.assertNotIn("hostname", launcher)
         self.assertNotIn("container_name", launcher)
@@ -131,9 +161,9 @@ class ProductComposeTests(unittest.TestCase):
             self.assertEqual(self.config["volumes"][volume]["name"], "%s_%s" % (project, volume))
 
     def test_users_capabilities_and_roots(self):
+        users_hold(self, self.services, self.uid, self.gid)
         for name, s in self.services.items():
             with self.subTest(service=name):
-                self.assertEqual(s["user"], "0:0" if name == "init" else "%s:%s" % (UID, GID))
                 self.assertIs(s.get("read_only"), True)
                 self.assertEqual(s.get("cap_drop"), ["ALL"])
                 self.assertEqual(s.get("cap_add", []), ["CHOWN"] if name == "init" else [])
@@ -145,8 +175,10 @@ class ProductComposeTests(unittest.TestCase):
                     self.assertEqual(s.get("group_add", []), [])
         self.assertNotIn("FOWNER", json.dumps(self.config))
         init = self.services["init"]
-        self.assertEqual(init["command"][:2], [UID, GID])
         self.assertEqual(sorted(init["command"][2:]), sorted(v["target"] for v in mounts(init, "volume")))
+        # MFL060: nothing in its environment names another `uid_map` (MDF_TEST_UID_MAP is of the tests alone)
+        self.assertNotIn("environment", init)
+        self.assertNotIn("env_file", init)
         self.assertEqual(len(init["command"]) - 2, len(self.config["volumes"]))      # the root of every named volume
         self.assertFalse([v for v in mounts(init) if v["target"] in ("/data", "/state", "/run/mdf/env")])
 
@@ -182,7 +214,9 @@ class ProductComposeTests(unittest.TestCase):
         def seen(name):
             return {v["target"]: ("ro" if v.get("read_only") else "rw") for v in mounts(self.services[name])}
         self.assertEqual(seen("api"), {"/data": "rw", "/run/mdf/api": "rw", "/run/mdf/settings": "ro"})
-        self.assertEqual(seen("nginx"), {"/etc/nginx/templates/default.conf.template": "ro", "/run/mdf/api": "ro"})
+        self.assertEqual(seen("nginx"), {"/etc/nginx/templates/default.conf.template": "ro", "/run/mdf/api": "ro",
+                                         "/etc/nginx/nginx.conf": "ro"})
+        nginx_conf(self, self.services["nginx"])
         # `config` reads the archive before any service opens it (its identity against the settings), and only reads it
         self.assertEqual(seen("config"), {"/run/mdf/env": "ro", "/run/mdf/settings": "rw", "/data": "ro"})
         self.assertEqual(self.services["config"]["command"][-1], "--write")       # `--check` only when `make status` asks
@@ -205,7 +239,7 @@ class ProductComposeTests(unittest.TestCase):
         for name in ("worker", "cli", "bench"):
             secrets = [t for t in self.services[name]["tmpfs"] if t.startswith("/run/mdf/secrets:")]
             self.assertEqual(len(secrets), 1)
-            for option in ("mode=0700", "uid=" + UID, "gid=" + GID, "noexec"):
+            for option in ("mode=0700", "uid=" + self.uid, "gid=" + self.gid, "noexec"):
                 self.assertIn(option, secrets[0])
         self.assertFalse([t for t in self.services["api"].get("tmpfs", []) if "secrets" in t])
 
@@ -220,6 +254,7 @@ class GpuComposeTests(unittest.TestCase):
     def setUpClass(cls):
         cls.config = load("compose-gpu.json", "--profile gpu")
         cls.services = cls.config["services"]
+        cls.uid, cls.gid = pair(cls.config)
 
     def test_the_two_services_of_the_profile(self):
         gpu = {name for name, s in self.services.items() if "gpu" in (s.get("profiles") or [])}
@@ -243,7 +278,7 @@ class GpuComposeTests(unittest.TestCase):
         for name in ("gpu", "gpu-prepare"):
             with self.subTest(service=name):
                 s = self.services[name]
-                self.assertEqual(s["user"], "%s:%s" % (UID, GID))
+                self.assertEqual(s["user"], "%s:%s" % (self.uid, self.gid))
                 self.assertIs(s.get("read_only"), True)
                 self.assertEqual(s.get("cap_drop"), ["ALL"])
                 self.assertEqual(s.get("cap_add", []), [])
@@ -280,6 +315,7 @@ class ServerComposeTests(unittest.TestCase):
     def setUpClass(cls):
         cls.config = load("compose-server.json", "-f compose.server.yaml --profile prepare", server=True)
         cls.services = cls.config["services"]
+        cls.uid, cls.gid = pair(cls.config)
 
     def test_the_services(self):
         self.assertEqual(sorted(self.services), ["gpu", "init", "nginx", "server-prepare"])
@@ -302,12 +338,13 @@ class ServerComposeTests(unittest.TestCase):
         self.assertEqual(gpu["command"][:5], ["serve", "--listen", "0.0.0.0:8000", "--key-file", "/run/mdf/server/key"])
 
     def test_the_keys_are_private_files_never_an_environment(self):
+        users_hold(self, self.services, self.uid, self.gid)
+        self.assertNotIn("environment", self.services["init"])            # MFL060: no other `uid_map` for `init`
         for name, s in self.services.items():
             with self.subTest(service=name):
                 self.assertNotIn("env_file", s)
                 for variable in s.get("environment") or {}:
                     self.assertIsNone(KEY_NAME.search(variable), variable)
-                self.assertEqual(s["user"], "0:0" if name == "init" else "%s:%s" % (UID, GID))
                 self.assertEqual(s.get("cap_add", []), ["CHOWN"] if name == "init" else [])
                 self.assertIs(s.get("read_only"), True)
                 self.assertEqual(s["memswap_limit"], s["mem_limit"])
@@ -316,6 +353,9 @@ class ServerComposeTests(unittest.TestCase):
         tls = [v for v in mounts(self.services["nginx"], "bind") if v["target"] == "/etc/mdf/tls"][0]
         self.assertIs(tls.get("read_only"), True)
         self.assertFalse([v for v in mounts(self.services["nginx"]) if "key" in v["target"]])
+
+    def test_nginx_gets_the_configuration_of_the_checkout(self):
+        nginx_conf(self, self.services["nginx"])
 
 
 class PublicComposeTests(unittest.TestCase):
@@ -353,6 +393,32 @@ class PublicComposeTests(unittest.TestCase):
 
 
 class TemplateTests(unittest.TestCase):
+    def test_the_configuration_of_nginx_as_the_image_with_its_user(self):
+        """MFL060 (plan r2 §4.3): the main configuration of the image, with `user root root;` alone in place of its
+        user: as UID 0 of a rootless daemon, without capabilities, nginx changes to no other user; as the user of the
+        host on a normal daemon, the directive is ignored."""
+        text = (ROOT / "docker/nginx/nginx.conf").read_text()
+        lines = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+        self.assertEqual([line for line in lines if line.startswith("user ")], ["user root root;"])
+        for line in ("worker_processes auto;", "pid /run/nginx.pid;", "include /etc/nginx/mime.types;",
+                     "include /etc/nginx/conf.d/*.conf;"):
+            self.assertIn(line, lines)
+        self.assertNotIn("listen", text)                                   # the servers are in the templates
+
+    def test_the_files_of_compose_without_an_environment_for_init_and_the_user_of_the_faults(self):
+        """MFL060 (plan r2 §4.2, §9): the three compose files, as text: `init` has no `environment` nor `env_file`;
+        the service `no-group` of the suite is MDF_COMPOSE_FAULT_USER, which `docker_identity` exports."""
+        for name in ("compose.yaml", "compose.server.yaml", "docker/dev/compose.yaml"):
+            with self.subTest(file=name):
+                text = (ROOT / name).read_text()
+                init = re.search(r"(?m)^  init:\n((?:(?:    .*)?\n)+)", text)
+                if init is None:
+                    continue
+                self.assertNotRegex(init.group(1), r"(?m)^    (environment|env_file):")
+        dev = (ROOT / "docker/dev/compose.yaml").read_text()
+        group = re.search(r"(?m)^  no-group:\n((?:(?:    .*)?\n)+)", dev).group(1)
+        self.assertRegex(group, r'(?m)^    user: "\$\{MDF_COMPOSE_FAULT_USER:\?[^}]*\}"$')
+
     def test_the_door_answers_to_the_loopback_names_and_closes_the_others(self):
         text = (ROOT / "docker/nginx/local.conf.template").read_text()
         self.assertIn("server_name 127.0.0.1 localhost;", text)
