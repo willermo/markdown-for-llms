@@ -1,6 +1,6 @@
 """`uv.lock` closes on Linux for the images of the product (MFL051, docker/app/Dockerfile).
 
-The images install the extras `app` and `engine` and the group `dev` with `uv sync --frozen` on linux/amd64 and
+The images install the extras `app` and `engine` and the group `dev` with `uv sync --locked` on linux/amd64 and
 linux/arm64. This guard reads the lock alone, without a network and without uv: for each of the two machines it
 walks the dependencies of the project with the markers of that machine and asserts that every package it reaches
 has a wheel that CPython 3.12 on glibc Linux can install. The project itself is not walked into a wheel (the

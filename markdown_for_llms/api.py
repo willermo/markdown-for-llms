@@ -32,6 +32,29 @@ TRANSIT_NOTICE = ("With Datalab the document leaves this computer: it is uploade
                   "Datalab account, not on this app. Send only documents you may share with Datalab.")
 
 
+class ClosingStream(StreamingResponse):
+    """The response of an open file read in pieces of 64 KiB (E1 of MFL053). The file is closed after its last piece
+    and, however the response ends, when its ASGI call ends (C-STREAM): a client that leaves, a task cancelled or a
+    `send` that fails before the body. A file closed twice is closed once."""
+
+    def __init__(self, file, **kwargs):
+        self.file = file
+
+        def pieces():
+            try:
+                while chunk := file.read(65536):
+                    yield chunk
+            finally:
+                file.close()
+        super().__init__(pieces(), **kwargs)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.file.close()
+
+
 def worker_readiness(text):
     """{ready, message, converters, gpu, code, commands} from the readiness the worker records: a JSON object since
     tranche C of MFL032 (availability per converter), a text before it; since MFL023 B5 also the closed values of the
@@ -65,6 +88,7 @@ def job_request(query, allowed=routes.JOB_OPTIONS):
 
 
 PRESET_BODY_BYTES = 16384
+HISTORY_PARAMETERS = ('limit', 'before', 'state', 'route', 'archive', 'since', 'until')
 
 
 async def json_body(request, keys, code='preset_invalid'):
@@ -111,8 +135,9 @@ def create_app(settings):
 
     @app.exception_handler(StorageError)
     async def storage_error(request, exc):
+        # E7 of MFL053: the code of every refusal that carries one (`Refused`, the quotas), always with 409
         body = {'error': str(exc)}
-        if isinstance(exc, Refused):
+        if getattr(exc, 'code', None):
             body['code'] = exc.code
         return JSONResponse(body, status_code=409)
 
@@ -270,8 +295,39 @@ def create_app(settings):
     def cancel(run_id: str):
         return service.cancel(run_id)
 
+    # --- the archive of the user (MFL053): history, pin, deletion, quota; every parameter read by the service, so
+    # a value out of form is a 409 with its code, never a 422 of FastAPI
+
+    @app.get('/api/v1/history')
+    def history(request: Request):
+        query = request.query_params
+        if set(query) - set(HISTORY_PARAMETERS):
+            raise Refused('history_invalid')
+        return service.history(**{k: query[k] for k in HISTORY_PARAMETERS if k in query})
+
+    @app.post('/api/v1/runs/{run_id}/pin')
+    def pin(run_id: str):
+        return service.pin(run_id, True)
+
+    @app.post('/api/v1/runs/{run_id}/unpin')
+    def unpin(run_id: str):
+        return service.pin(run_id, False)
+
+    @app.delete('/api/v1/runs/{run_id}')
+    def delete(run_id: str):
+        return service.delete(run_id)
+
+    @app.get('/api/v1/users/{user}/quota')
+    def quota(user: str):
+        return service.quota(user)
+
+    @app.put('/api/v1/users/{user}/quota')
+    async def set_quota(user: str, request: Request):
+        body = await json_body(request, ('storage_mib',), code='quota_invalid')
+        return await run_in_threadpool(service.set_quota, user, body['storage_mib'])
+
     def artifact(run_id, artifact_id):
-        row = service.storage.get(run_id)
+        row = service.row(run_id)
         if not row['manifest'] or not row['result_path']:
             raise StorageError('Result not available')
         try:
@@ -298,6 +354,7 @@ def create_app(settings):
 
     @app.get('/api/v1/runs/{run_id}/text')
     def text(run_id: str, offset: int = 0):
+        service.row(run_id)          # a removed run answers run_removed, also without a manifest (BK-1 of MFL053)
         job = service.get(run_id)
         if not job['manifest']:
             raise StorageError('Text not available yet')
@@ -352,7 +409,7 @@ def create_app(settings):
 
     @app.get('/api/v1/runs/{run_id}/source')
     def source(run_id: str):
-        row = service.storage.get(run_id)
+        row = service.row(run_id)
         try:
             with open_file(service.storage.root, row['source_path']) as stream:
                 data = stream.read(settings.upload_mib * 1048576 + 1)
@@ -367,12 +424,12 @@ def create_app(settings):
 
     @app.get('/api/v1/runs/{run_id}/bundle')
     def bundle(run_id: str):
-        path = service.bundle(run_id)
-        def stream():
-            with open_file(service.storage.root, str(path.relative_to(service.storage.root))) as source:
-                while chunk := source.read(65536):
-                    yield chunk
-        return StreamingResponse(stream(), media_type='application/zip', headers={'Content-Disposition': f'attachment; filename="{run_id}.zip"'})
+        # E1 of MFL053: the ZIP opened under its lock; a removal after the opening leaves the descriptor valid, so
+        # the download ends whole. The descriptor is closed at the end of the stream and, however the response ends
+        # (C-STREAM), when its ASGI call ends
+        opened = service.bundle(run_id)
+        return ClosingStream(opened.stream, media_type='application/zip',
+                             headers={'Content-Disposition': f'attachment; filename="{run_id}.zip"'})
 
     @app.get('/')
     def index():

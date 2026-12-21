@@ -29,12 +29,12 @@ ENGINE = ('marker-pdf[full]==2.2.0','surya-ocr==0.23.0','indra-ocr==1.1.2','pypd
 BENCH = ENGINE + ('mdit-py-plugins==0.5.0',)
 BENCH_CU132 = ('marker-pdf[full]==2.2.0','surya-ocr==0.23.0','torch==2.15.0','torchvision==0.29.1','markdown-it-py==4.0.0','mdit-py-plugins==0.5.0')
 EXTRAS = {
-    'app': ('fastapi==0.142.2','uvicorn==0.54.0','python-multipart','markdown-it-py==4.0.0','mdit-py-plugins==0.5.0','pillow==10.4.0'),
+    'app': ('fastapi==0.142.2','uvicorn==0.54.0','python-multipart==0.0.32','markdown-it-py==4.0.0','mdit-py-plugins==0.5.0','pillow==10.4.0'),
     'engine': ENGINE, 'bench': BENCH, 'bench-cu132': BENCH_CU132,
 }
 
 
-BASE = ('requests>=2.31.0','charset-normalizer>=3.5.2','python-dotenv>=1.0.0')
+BASE = ('requests<3,>=2.31.0','charset-normalizer<4,>=3.5.2','python-dotenv<2,>=1.0.0')
 
 
 def metadata_bytes(extras=None, base=BASE):
@@ -138,6 +138,24 @@ class ArchiveIntegrityTests(unittest.TestCase):
         verify.check_metadata(metadata_bytes(), ep)
         with self.assertRaises(ValueError):
             verify.check_metadata(metadata_bytes(base=BASE + ('tqdm>=4.66.0',)), ep)
+        # the range of each base requirement (MFL053): the order of its specifiers is the writer's, the set is not
+        verify.check_metadata(metadata_bytes(base=('requests>=2.31.0,<3',) + BASE[1:]), ep)
+        bases = {
+            'no upper bound (the requirements before MFL053)': ('requests>=2.31.0','charset-normalizer>=3.5.2','python-dotenv>=1.0.0'),
+            'an upper bound across two majors': ('requests<4,>=2.31.0',) + BASE[1:],
+            'another lower bound': ('requests<3,>=2.0.0',) + BASE[1:],
+            'a third specifier': ('requests<3,>=2.31.0,!=2.32.0',) + BASE[1:],
+            'a duplicate': BASE + ('requests<3,>=2.31.0',),
+            'one missing': BASE[1:],
+            'an unpinned python-multipart in app': None,
+        }
+        for name, base in bases.items():
+            with self.subTest(base=name), self.assertRaises(ValueError):
+                if base is None:
+                    app = tuple('python-multipart' if r.startswith('python-multipart') else r for r in EXTRAS['app'])
+                    verify.check_metadata(metadata_bytes(dict(EXTRAS, app=app)), ep)
+                else:
+                    verify.check_metadata(metadata_bytes(base=base), ep)
 
     def test_full_synthetic_chain_and_stale_module(self):
         files = {name:('synthetic '+name+'\n').encode() for name in verify.MODULE_FILES}

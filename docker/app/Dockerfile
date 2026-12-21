@@ -2,19 +2,21 @@
 # Images of the product (MFL051): one file, three targets, built by `make images` with the capped builder
 # of the toolchain (`mdf-bench-toolchain`, markdown_for_llms/engine/data/toolchain.json).
 #
-#   engine  the engine and the product: extras `app` and `engine` of uv.lock and the project, installed from
-#           the wheel built here (not editable). The launcher, the worker, the CLI and the children that
-#           run Python use this image; a child gets it by ID, from the launcher's own container.
+#   engine  the engine and the product: extras `app` and `engine` of uv.lock and the project, installed not
+#           editable from uv.lock (`uv sync --locked --no-editable`), whose files must be those of the wheel
+#           built here. The launcher, the worker, the CLI and the children that run Python use this image; a
+#           child gets it by ID, from the launcher's own container.
 #           It also holds the Modal CLI 1.6.3 in a virtual environment of its own, /opt/modal, from a lock with
 #           hashes (docker/app/modal-requirements.txt): the worker runs it as a child process.
-#   api     the API alone: extra `app` and the same wheel (used from tranche A2).
+#   api     the API alone: extra `app` and the project installed the same way (used from tranche A2).
 #   dev     what the checks need: the dependencies of `engine` and the `dev` group WITHOUT the project, uv
 #           and what an offline build of the project reads (the Setuptools wheel and a uv cache that
 #           holds it). The suite installs the wheel under test itself.
 #
 # Every input is pinned: the base image by digest (the index of amd64 and arm64, the same base as the
 # toolchain image), uv 0.13.7 by the SHA-256 of its release archive, CPython 3.12.13 as uv installs it,
-# the packages by uv.lock (`--frozen`), Setuptools 84.0.0 by SHA-256, and the Debian packages below from the
+# the packages by uv.lock (`--locked`: a pyproject.toml that uv.lock does not match stops the build),
+# Setuptools 84.0.0 by SHA-256, and the Debian packages below from the
 # snapshot of the toolchain image (snapshot.debian.org at a fixed date, `--no-install-recommends`, the apt
 # lists removed in the same layer). tests/unit/test_dockerignore.py (`TestPins`) holds the two lists.
 #
@@ -83,13 +85,13 @@ COPY pyproject.toml uv.lock ./
 # archive only: its wheel is built here and must be pure Python.
 FROM toolbox AS deps
 RUN --mount=type=cache,target=/var/cache/uv \
-    /opt/mdf/uv sync --frozen --no-default-groups --extra app --extra engine --no-install-project \
+    /opt/mdf/uv sync --locked --no-default-groups --extra app --extra engine --no-install-project \
       --python 3.12.13 --managed-python \
  && grep -qx 'Tag: py3-none-any' /opt/mdf/venv/lib/python3.12/site-packages/[Ee]book[Ll]ib-0.18.dist-info/WHEEL
 
 FROM toolbox AS deps-api
 RUN --mount=type=cache,target=/var/cache/uv \
-    /opt/mdf/uv sync --frozen --no-default-groups --extra app --no-install-project --python 3.12.13 --managed-python
+    /opt/mdf/uv sync --locked --no-default-groups --extra app --no-install-project --python 3.12.13 --managed-python
 
 # The Modal CLI in a virtual environment of its own (MFL051 A2): `modal==1.6.3` and its dependencies from a lock
 # with the SHA-256 of every file (docker/app/modal-requirements.txt, `--require-hashes`). The worker starts
@@ -109,6 +111,126 @@ RUN --mount=type=cache,target=/var/cache/uv \
     /opt/mdf/uv build --python /opt/mdf/python/cpython-3.12.13-linux-*-gnu/bin/python3.12 \
       --build-constraints build-constraints.txt --out-dir /dist \
  && test -f /dist/markdown_for_llms-1.0.0-py3-none-any.whl
+# The check of `engine` and `api` after `uv sync` (MFL053), tests/unit/test_install_check.py runs it on
+# synthetic installations.
+COPY <<'CHECK' /opt/mdf/check-install.py
+"""The project installed by `uv sync --no-editable` is the wheel of the stage `wheel`, file by file.
+
+Arguments: the wheel, the site-packages, the prefix of the environment, the directory the project was installed
+from. The files under the package directory and its dist-info are compared with the members of the wheel in
+both directions and byte for byte; nothing else of the project may be in site-packages. Allowed besides the
+members, by name: what the installer writes in the dist-info (EXTRAS; uv_build.json when uv built the project
+from its directory) and the bytecode it compiles
+(`__pycache__/<module>.cpython-312.pyc`), which no wheel holds and RECORD does not list. RECORD is checked apart:
+every row has the SHA-256 and the size of its file, except the row of RECORD itself, which has neither; the rows
+are exactly the files compared, the extras and the script of the entry point (`bin/mdf` of the environment),
+which runs `markdown_for_llms.cli:main`. direct_url.json names the directory, not editable.
+"""
+import base64
+import configparser
+import csv
+import hashlib
+import io
+import json
+import pathlib
+import re
+import stat
+import sys
+import zipfile
+
+PACKAGE, DIST = "markdown_for_llms", "markdown_for_llms-1.0.0.dist-info"
+RECORD = DIST + "/RECORD"
+EXTRAS = {DIST + "/" + name for name in ("INSTALLER", "REQUESTED", "direct_url.json", "uv_cache.json", "uv_build.json")}
+SCRIPT = "../../../bin/mdf"
+ENTRY_POINTS = {"console_scripts": {"mdf": "markdown_for_llms.cli:main"}}
+
+
+def fail(message):
+    sys.exit("install check: " + message)
+
+
+def digest(data):
+    return "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+
+
+def regular(path, name):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        fail("not a regular file: " + name)
+    return path.read_bytes()
+
+
+def inventory(site):
+    tops = sorted(p.name for p in site.iterdir() if p.name.lower().replace("-", "_").startswith(PACKAGE))
+    if tops != sorted((PACKAGE, DIST)):
+        fail("the project in site-packages is not one package and one dist-info: " + ", ".join(tops))
+    found = {}
+    for top in (PACKAGE, DIST):
+        for path in sorted((site / top).rglob("*")):
+            name = path.relative_to(site).as_posix()
+            if stat.S_ISDIR(path.lstat().st_mode):
+                continue
+            if path.parent.name == "__pycache__" and re.fullmatch(r"[A-Za-z0-9_]+\.cpython-312\.pyc", path.name):
+                continue
+            found[name] = regular(path, name)
+    return found
+
+
+def main(wheel, site, prefix, source):
+    with zipfile.ZipFile(wheel) as archive:
+        members = {i.filename: archive.read(i) for i in archive.infolist() if not i.is_dir()}
+    outside = sorted(n for n in members if n.split("/")[0] not in (PACKAGE, DIST))
+    if outside or RECORD not in members:
+        fail("unexpected wheel: " + ", ".join(outside or [RECORD + " missing"]))
+    installed = inventory(site)
+    if RECORD not in installed:
+        fail(RECORD + " missing")
+    ours = {n: d for n, d in installed.items() if n not in EXTRAS and n != RECORD}
+    theirs = {n: d for n, d in members.items() if n != RECORD}
+    missing, extra = sorted(set(theirs) - set(ours)), sorted(set(ours) - set(theirs))
+    differ = sorted(n for n in set(ours) & set(theirs) if ours[n] != theirs[n])
+    if missing or extra or differ:
+        fail("not the wheel: missing %s, extra %s, different %s" % (missing, extra, differ))
+    script = regular(prefix / "bin" / "mdf", "bin/mdf")
+    rows, seen = list(csv.reader(io.StringIO(installed[RECORD].decode("utf-8")))), set()
+    for row in rows:
+        if len(row) != 3 or row[0] in seen:
+            fail("RECORD row malformed or repeated: %r" % (row,))
+        name, sha, size = row
+        seen.add(name)
+        if name == RECORD:
+            if sha or size:
+                fail("RECORD has a digest for itself")
+            continue
+        data = script if name == SCRIPT else installed.get(name)
+        if data is None:
+            fail("RECORD lists a file outside the comparison: " + name)
+        if sha != digest(data) or size != str(len(data)):
+            fail("RECORD digest or size differs: " + name)
+    if seen != set(installed) | {SCRIPT}:
+        fail("RECORD does not list exactly the installed files: %s" % sorted(seen ^ (set(installed) | {SCRIPT})))
+    entry = configparser.ConfigParser(interpolation=None, strict=True)
+    entry.optionxform = str
+    entry.read_string(installed[DIST + "/entry_points.txt"].decode("utf-8"))
+    if {s: dict(entry[s]) for s in entry.sections()} != ENTRY_POINTS:
+        fail("entry points differ")
+    lines = script.decode("utf-8").splitlines()
+    shebang = re.fullmatch(r"#!(\S+)", lines[0]) if lines else None
+    if (not shebang or pathlib.Path(shebang[1]).parent != prefix / "bin" or
+            "from markdown_for_llms.cli import main" not in lines or "    sys.exit(main())" not in lines):
+        fail("bin/mdf does not run markdown_for_llms.cli:main with the interpreter of the environment")
+    direct = json.loads(installed.get(DIST + "/direct_url.json", b"null"))
+    if (not isinstance(direct, dict) or direct.get("url") != source.as_uri() or
+            not isinstance(direct.get("dir_info"), dict) or direct["dir_info"].get("editable")):
+        fail("not installed from %s, not editable: %r" % (source, direct))
+    print("install check: %d files equal to the wheel, %d extras of the installer, RECORD and bin/mdf verified"
+          % (len(ours), len(set(installed) & EXTRAS)))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 5:
+        fail("usage: check-install.py WHEEL SITE_PACKAGES PREFIX SOURCE")
+    main(*(pathlib.Path(a) for a in sys.argv[1:]))
+CHECK
 
 # What an offline build of the project reads (docs/how-to/uv-environment.md, "Run the full check"): the
 # Setuptools wheel, by SHA-256, and a uv cache filled by this uv with that wheel only, required by hash and
@@ -143,10 +265,24 @@ RUN rm -f /etc/apt/sources.list.d/debian.sources \
  && echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/${SNAPSHOT} trixie-security main" >> /etc/apt/sources.list \
  && apt-get -o Acquire::Retries=3 update && apt-get install -y --no-install-recommends ${ENGINE_PACKAGES} \
  && rm -rf /var/lib/apt/lists/* && fc-cache -s > /dev/null
-RUN --mount=type=bind,from=toolbox,source=/opt/mdf/uv,target=/usr/local/bin/uv \
+# The project, not editable, from uv.lock (MFL053): `uv sync --locked --offline`, built from the context with the
+# Setuptools of the seed (required by SHA-256). The context and the cache are writable copies the image does not
+# keep. The sync adds the project and nothing else (the dist-info of the other packages are those of before), and
+# the files installed must then be, byte for byte, those of the wheel of the stage `wheel`, built as the full
+# check builds it (/opt/mdf/check-install.py).
+RUN --mount=type=bind,source=.,target=/src,rw \
+    --mount=type=bind,from=toolbox,source=/opt/mdf/uv,target=/usr/local/bin/uv \
+    --mount=type=bind,from=seed,source=/opt/mdf/seed/uv,target=/tmp/uv-cache,rw \
     --mount=type=bind,from=wheel,source=/dist,target=/dist \
-    UV_NO_CACHE=1 uv pip install --python /opt/mdf/venv/bin/python --offline --no-deps --compile-bytecode \
-      /dist/markdown_for_llms-1.0.0-py3-none-any.whl
+    --mount=type=bind,from=wheel,source=/opt/mdf/check-install.py,target=/tmp/check-install.py \
+    site=/opt/mdf/venv/lib/python3.12/site-packages \
+ && before="$(cd "$site" && LC_ALL=C ls -d -- *.dist-info)" \
+ && cd /src && UV_PYTHON_INSTALL_DIR=/opt/mdf/python UV_PROJECT_ENVIRONMENT=/opt/mdf/venv UV_CACHE_DIR=/tmp/uv-cache \
+      UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1 UV_NO_PROGRESS=1 UV_PYTHON_DOWNLOADS=never \
+      uv sync --locked --offline --no-dev --no-editable --extra app --extra engine --python 3.12.13 --managed-python \
+ && test "$(cd "$site" && LC_ALL=C ls -d -- *.dist-info | grep -vx markdown_for_llms-1.0.0.dist-info)" = "$before" \
+ && /opt/mdf/venv/bin/python -I -B /tmp/check-install.py /dist/markdown_for_llms-1.0.0-py3-none-any.whl "$site" \
+      /opt/mdf/venv /src
 # The build inputs of this image, recorded for the payload gate (`containers.inputs_sha256`): a child and
 # the launcher report what their image was built from.
 RUN --mount=type=bind,source=.,target=/context \
@@ -158,10 +294,24 @@ FROM ${BASE} AS api
 COPY --from=toolbox /opt/mdf/python /opt/mdf/python
 COPY --from=deps-api /opt/mdf/venv /opt/mdf/venv
 ENV PATH=/opt/mdf/venv/bin:/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8
-RUN --mount=type=bind,from=toolbox,source=/opt/mdf/uv,target=/usr/local/bin/uv \
+# The project, not editable, from uv.lock (MFL053): `uv sync --locked --offline`, built from the context with the
+# Setuptools of the seed (required by SHA-256). The context and the cache are writable copies the image does not
+# keep. The sync adds the project and nothing else (the dist-info of the other packages are those of before), and
+# the files installed must then be, byte for byte, those of the wheel of the stage `wheel`, built as the full
+# check builds it (/opt/mdf/check-install.py).
+RUN --mount=type=bind,source=.,target=/src,rw \
+    --mount=type=bind,from=toolbox,source=/opt/mdf/uv,target=/usr/local/bin/uv \
+    --mount=type=bind,from=seed,source=/opt/mdf/seed/uv,target=/tmp/uv-cache,rw \
     --mount=type=bind,from=wheel,source=/dist,target=/dist \
-    UV_NO_CACHE=1 uv pip install --python /opt/mdf/venv/bin/python --offline --no-deps --compile-bytecode \
-      /dist/markdown_for_llms-1.0.0-py3-none-any.whl
+    --mount=type=bind,from=wheel,source=/opt/mdf/check-install.py,target=/tmp/check-install.py \
+    site=/opt/mdf/venv/lib/python3.12/site-packages \
+ && before="$(cd "$site" && LC_ALL=C ls -d -- *.dist-info)" \
+ && cd /src && UV_PYTHON_INSTALL_DIR=/opt/mdf/python UV_PROJECT_ENVIRONMENT=/opt/mdf/venv UV_CACHE_DIR=/tmp/uv-cache \
+      UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1 UV_NO_PROGRESS=1 UV_PYTHON_DOWNLOADS=never \
+      uv sync --locked --offline --no-dev --no-editable --extra app --python 3.12.13 --managed-python \
+ && test "$(cd "$site" && LC_ALL=C ls -d -- *.dist-info | grep -vx markdown_for_llms-1.0.0.dist-info)" = "$before" \
+ && /opt/mdf/venv/bin/python -I -B /tmp/check-install.py /dist/markdown_for_llms-1.0.0-py3-none-any.whl "$site" \
+      /opt/mdf/venv /src
 
 # `dev`: the `dev` group on top of the dependencies of the engine, uv, the Setuptools wheel and the seed of
 # the uv cache. The venv, its `.lock`, `bin` and `site-packages` are writable by every UID: the container
@@ -186,7 +336,7 @@ RUN --mount=type=cache,target=/var/cache/uv \
     --mount=type=bind,source=uv.lock,target=/src/uv.lock \
     cd /src && UV_PYTHON_INSTALL_DIR=/opt/mdf/python UV_PROJECT_ENVIRONMENT=/opt/mdf/venv UV_CACHE_DIR=/var/cache/uv \
       UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1 UV_NO_PROGRESS=1 UV_PYTHON_DOWNLOADS=never \
-      /opt/mdf/uv sync --frozen --no-default-groups --extra app --extra engine --group dev --no-install-project \
+      /opt/mdf/uv sync --locked --no-default-groups --extra app --extra engine --group dev --no-install-project \
         --python 3.12.13 --managed-python \
  && : > /opt/mdf/venv/.lock && chmod 0666 /opt/mdf/venv/.lock \
  && chmod a+rwx /opt/mdf/venv /opt/mdf/venv/bin /opt/mdf/venv/lib/python3.12/site-packages

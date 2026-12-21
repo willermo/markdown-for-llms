@@ -34,7 +34,7 @@ STATES = (BROKEN, NOT_CONFIGURED, DISABLED, AVAILABLE)
 LOCAL = ("text", "pandoc", "libreoffice", "djvutxt", "marker")
 DATALAB, MARKER_SERVER = "datalab", "marker-server"
 ENV_FILE = ".env"
-SERVERS_FILE = "state/config/servers.json"
+SERVERS_FILE = "make config-put FILE=servers.json"   # MFL053: config/ of the state volume
 # The closed codes that mean "something is missing", each with what is missing: (name, where, kind). A name of
 # None is filled by the caller (the keys of an endpoint). Every other code of a route that cannot run is `broken`,
 # but those of DISABLED.

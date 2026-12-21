@@ -223,6 +223,25 @@ class TestPins(unittest.TestCase):
         self.assertEqual(len(adds), 3)
         self.assertTrue(all(a.startswith("--checksum=sha256:") for a in adds))
 
+    def test_every_python_install_is_from_a_lock(self):
+        """MFL053: `uv sync --locked` from uv.lock, never `--frozen`; the project not editable in `engine` and `api`,
+        then checked against the wheel; one `uv pip install`, the Modal CLI from its lock with hashes."""
+        self.assertNotIn("--frozen", self.dockerfile)
+        code = re.sub(r"^COPY <<'CHECK' .*?^CHECK$", "", self.dockerfile, flags=re.M | re.S)
+        code = " ".join(line for line in code.replace("\\\n", " ").splitlines() if not line.lstrip().startswith("#"))
+        code = " ".join(code.split())
+        syncs = re.findall(r"uv sync ([^&]*)", code)
+        self.assertEqual(len(syncs), 5)                                     # deps, deps-api, engine, api, dev
+        self.assertTrue(all(s.startswith("--locked ") for s in syncs), syncs)
+        project = [s for s in syncs if "--no-install-project" not in s]
+        self.assertEqual(sorted(s.split(" --python")[0] for s in project),
+                         ["--locked --offline --no-dev --no-editable --extra app",
+                          "--locked --offline --no-dev --no-editable --extra app --extra engine"])
+        self.assertEqual(code.count("/tmp/check-install.py /dist/markdown_for_llms-1.0.0-py3-none-any.whl"), 2)
+        self.assertEqual(re.findall(r"pip install ([^&]*)", code),
+                         ["--python /opt/modal/bin/python --require-hashes --no-deps -r /tmp/modal-requirements.txt "])
+        self.assertNotRegex(code, r"(?<!uv )\bpip3? install|-m pip|pip sync|uv tool|uv add")
+
     def test_the_builder_of_the_makefile_is_the_one_of_toolchain_json(self):
         spec = json.loads((ROOT / "markdown_for_llms/engine/data/toolchain.json").read_text())["builder"]
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")

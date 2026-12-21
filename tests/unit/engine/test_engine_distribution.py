@@ -35,7 +35,9 @@ class InstalledWheelTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(name, listed)
                 self.assertEqual(Path(self.dist.locate_file(name)).read_bytes(), (ROOT / name).read_bytes())
-        self.assertIn("charset-normalizer>=3.5.2", self.dist.requires or [])
+        # MFL053: the range never crosses a major version (the writer of METADATA chooses the order of the specifiers)
+        found = [r for r in self.dist.requires or [] if r.split("<")[0].split(">")[0] == "charset-normalizer"]
+        self.assertEqual([set(r.removeprefix("charset-normalizer").split(",")) for r in found], [{">=3.5.2", "<4"}])
 
     def test_a_conversion_with_the_installed_engine(self):
         require_toolchain()

@@ -72,7 +72,7 @@ class ProductTests(unittest.TestCase):
                         f.write(b'tampered')
                 if fixture['expected']['ordinary_download']:
                     bundle = self.service.bundle(job['id'])
-                    with zipfile.ZipFile(bundle) as archive:
+                    with bundle.stream as stream, zipfile.ZipFile(stream) as archive:
                         manifest = json.loads(archive.read('manifest.json'))
                         self.assertEqual(archive.read('result/document.md'), fixture['raw'].encode())
                         self.assertEqual(manifest['bundle'], fixture['expected']['bundle'])
@@ -322,7 +322,7 @@ class ProductTests(unittest.TestCase):
         self.assertEqual([r['kind'] for r in inspect('k[[y, z, v]](y,z)', [])['references']], ['local-unresolved'])
         job = self.completed('k[[y, z, v]](y,z)')
         self.assertEqual((job['state'], job['bundle'], job['download_available']), ('completed', 'unchecked', True))
-        with zipfile.ZipFile(self.service.bundle(job['id'])) as archive:
+        with self.service.bundle(job['id']).stream as stream, zipfile.ZipFile(stream) as archive:
             self.assertEqual(json.loads(archive.read('manifest.json'))['bundle'], 'unchecked')
             self.assertEqual(archive.read('result/document.md'), b'k[[y, z, v]](y,z)')
 

@@ -132,7 +132,7 @@ class FormatsThroughTheProductTests(unittest.TestCase):
                                           'transit_confirmed': True})
         self.assertEqual(self.service.submit(io.BytesIO(docx), 'a.docx', {'route': 'marker'})['options']['route'], 'marker')
 
-    def test_a_retry_confirms_a_transit_again_and_maps_the_options_of_schema_2(self):
+    def test_a_retry_confirms_a_transit_again_and_refuses_the_options_of_schema_2(self):
         pdf = SAMPLES['pdf'][1]
         job = self.service.submit(io.BytesIO(pdf), 'a.pdf', {'route': 'datalab', 'transit_confirmed': True})
         self.service.cancel(job['id'])
@@ -140,7 +140,7 @@ class FormatsThroughTheProductTests(unittest.TestCase):
             self.service.retry(job['id'])
         self.assertEqual(raised.exception.code, 'transit_not_confirmed')
         self.assertTrue(self.service.retry(job['id'], {'transit_confirmed': True})['options']['transit_confirmed'])
-        # a run of schema 2: force_ocr becomes ocr force, strip_existing_ocr has no equivalent
+        # a run of schema 2 (Marker 1): since MFL018 (c) its options are shown as stored and its retry is refused
         old = self.service.submit(io.BytesIO(pdf), 'b.pdf')
         v2 = dict(use_llm=False, force_ocr=True, strip_existing_ocr=True, disable_image_extraction=False,
                   paginate_output=True, pdftext_workers=1, layout_batch_size=1, recognition_batch_size=1,
@@ -148,11 +148,11 @@ class FormatsThroughTheProductTests(unittest.TestCase):
                   lowres_image_dpi=96, highres_image_dpi=192)
         with self.service.storage.connect() as conn:
             conn.execute("UPDATE runs SET options=?, state='failed' WHERE id=?", (json.dumps(v2), old['id']))
-        self.assertEqual(self.service.get(old['id'])['options']['ocr'], 'force')
-        retry = self.service.retry(old['id'])
-        self.assertEqual(retry['options'], {'route': None, 'ocr': 'force', 'lang': None, 'datalab_mode': None,
-                                            'transit_confirmed': False})
-        self.assertEqual(stored_options(json.dumps(v2))['ocr'], 'force')
+        self.assertEqual(self.service.get(old['id'])['options'], v2)
+        with self.assertRaises(Refused) as raised:
+            self.service.retry(old['id'])
+        self.assertEqual(raised.exception.code, 'invalid_setting')
+        self.assertEqual(stored_options(json.dumps(v2)), v2)
 
     def test_bundle_and_source_keep_the_extension_and_media_type(self):
         name, data = SAMPLES['docx']
@@ -165,7 +165,7 @@ class FormatsThroughTheProductTests(unittest.TestCase):
         write_json(scratch, 'engine.json', {'inventory': [identify(scratch / 'original', 'document.md')], 'inventory_complete': True})
         worker.publish(row, scratch, {'test': 'mock'}, {'elapsed_seconds': 0})
         worker.storage.close()
-        with zipfile.ZipFile(self.service.bundle(job['id'])) as archive:
+        with self.service.bundle(job['id']).stream as stream, zipfile.ZipFile(stream) as archive:
             self.assertEqual(sorted(archive.namelist()), ['manifest.json', 'result/document.md', 'source/document.docx'])
             self.assertEqual(archive.read('source/document.docx'), data)
         client = TestClient(create_app(self.settings), base_url=f'http://127.0.0.1:{self.settings.port}')

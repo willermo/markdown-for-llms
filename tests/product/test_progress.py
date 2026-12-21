@@ -15,7 +15,6 @@ from fastapi.testclient import TestClient
 from markdown_for_llms.api import create_app
 from markdown_for_llms.cli import ProgressLine, main
 from markdown_for_llms.engine.progress import Progress, finishing
-from markdown_for_llms.files import read_json
 from markdown_for_llms.services import Service, progress_view
 from markdown_for_llms.settings import ConfigurationError, Settings
 from markdown_for_llms.worker import Worker
@@ -97,8 +96,9 @@ class ProgressPersistenceTests(unittest.TestCase):
         self.assertTrue((result / 'diagnostics' / 'marker-1.log').is_file())
         self.assertEqual(sorted(p.name for p in (result / 'original').iterdir()), ['document.md'])
 
-    def test_force_ocr_is_ocr_force_and_strip_is_dropped(self):
-        # a run queued by a previous version, with the options of schema 2 (Marker 1)
+    def test_a_queued_run_with_the_options_of_marker_1_is_refused_and_its_source_kept(self):
+        """A run queued by a version of schema 2, with the options of Marker 1: since MFL018 (c) they are no longer
+        mapped (`force_ocr` to `ocr: force`), and the job fails before any conversion, its source kept."""
         job = self.service.submit(io.BytesIO(PDF), 'p.pdf')
         v2 = dict(use_llm=False, force_ocr=True, strip_existing_ocr=True, disable_image_extraction=False,
                   paginate_output=True, pdftext_workers=1, layout_batch_size=1, recognition_batch_size=1,
@@ -112,9 +112,10 @@ class ProgressPersistenceTests(unittest.TestCase):
         row = worker.claim()
         with patch('markdown_for_llms.worker.convert', side_effect=fake_convert(calls=calls)):
             worker.process(row)
-        self.assertEqual(calls[0]['request']['ocr'], 'force')
-        stored = read_json(self.service.storage.root / self.service.storage.get(job['id'])['result_path'], 'request.json')
-        self.assertEqual(stored['dropped_options'], ['strip_existing_ocr'])
+        self.assertEqual(calls, [])
+        failed = self.service.get(job['id'])
+        self.assertEqual((failed['state'], failed['error']), ('failed', 'Conversion refused: invalid_setting; source kept'))
+        self.assertEqual(failed['options'], v2)
 
     def test_stalled_and_timeout_messages(self):
         for code, settings, text in [('stalled', self.settings, 'No conversion progress for 900 s (MDF_STALL_SECONDS)'),
@@ -209,6 +210,26 @@ class ProgressViewTests(unittest.TestCase):
         self.assertEqual(client.get('/api/v1/runs/' + job['id']).json()['progress']['phase'], 'Reading pages')
         self.assertEqual(client.get('/api/v1/runs').json()[0]['progress']['current'], 12)
 
+    def test_a_time_out_of_range_in_the_snapshot_is_no_progress_and_the_reading_answers(self):
+        """MFL018 (d): the snapshot comes from the child, it is not trusted. An integer is a time only from 0 to 2**53
+        and a float only when finite; `math.isfinite` on a huge integer raised OverflowError and the GET answered
+        500."""
+        job = self.service.submit(io.BytesIO(PDF), 'p.pdf')
+        for key, value in (('updated', 10 ** 400), ('last_advance', 10 ** 400), ('updated', 2 ** 53 + 1),
+                           ('last_advance', -1)):
+            with self.subTest(key=key, value=value):
+                stored = json.dumps(dict(self.SNAPSHOT, **{key: value}))
+                self.assertIsNone(progress_view('running', stored, 900, now=1003.0))
+        for value in (0, 2 ** 53, 1000, 1000.5):
+            with self.subTest(value=value):
+                self.assertIsNotNone(progress_view('running', json.dumps(dict(self.SNAPSHOT, updated=value)), 900))
+        self.set_run(job['id'], 'running', json.dumps(dict(self.SNAPSHOT, updated=10 ** 400)))
+        client = TestClient(create_app(self.settings), base_url=f'http://127.0.0.1:{self.settings.port}')
+        answer = client.get('/api/v1/runs/' + job['id'])
+        self.assertEqual(answer.status_code, 200)
+        self.assertIsNone(answer.json()['progress'])
+        self.assertEqual(client.get('/api/v1/runs').status_code, 200)
+
     def test_cli_progress_line_only_on_a_terminal(self):
         class Stream(io.StringIO):
             def __init__(self, tty):
@@ -262,9 +283,6 @@ class SettingsTests(unittest.TestCase):
             with self.subTest(other=other):
                 self.assertEqual(replace(settings, **other).identity(), settings.identity())
         self.assertNotEqual(replace(settings, memory_mib=8192).identity(), settings.identity())
-        from markdown_for_llms import legacy_identity
-        root = settings.model_root
-        self.assertEqual(legacy_identity.v1(replace(settings, timeout_seconds=450), root), legacy_identity.v1(settings, root))
         self.assertEqual((changed.public()['timeout_seconds'], changed.public()['stall_seconds']), (600, 1200))
 
 

@@ -28,9 +28,16 @@
 #              `.env`, mounted read-only, at every use; never from its environment.
 #   nginx      the only door: 127.0.0.1:${MDF_PORT} -> the socket of the API.
 #   cli, bench (profile `tools`) `mdf ...` and `make bench` as one-off containers; they start no other service.
+#   admin, admin-data, admin-state, admin-archive  (profile `admin`, MFL053) the archive and the state as files:
+#              `make backup`, `make restore`, `make backup-folders`, `make config-put`, `make config-get` and what
+#              `make clean-archive` reads. No network, no key, no socket, no setting; each mounts only what it names.
 #   gpu-prepare, gpu  (profile `gpu`, MFL051 B; designed and tested with fake servers only) the local GPU: the
 #              pinned vLLM image with the front of gpu/local_front.py on a Unix socket of mdf-run, without network.
 #              `make gpu-prepare`, `make gpu-up`; `make restart` leaves it running, `make down` stops it.
+#
+# The archive (documents, conversions, the database) and the state (the spend ledger of the rented GPUs, config/,
+# the runs of the bench) are the named volumes mdf-data and mdf-state of the project (MFL053), on the Docker daemon
+# the receipt of the checkout names (.docker-daemon): `make backup` and `make restore` move them as files.
 #
 # Limit of a file bound alone (`.env`): a container keeps the file it was started with. After the file is
 # replaced on the host (the atomic save of an editor, `sed -i`), the routes with a key stop until `make restart`.
@@ -60,18 +67,14 @@ x-env-file: &env-file
     create_host_path: false
 
 x-data: &data
-  type: bind
-  source: ${MDF_COMPOSE_DATA:?run through make}
+  type: volume
+  source: mdf-data
   target: /data
-  bind:
-    create_host_path: false
 
 x-state: &state
-  type: bind
-  source: ${MDF_COMPOSE_STATE:?run through make}
+  type: volume
+  source: mdf-state
   target: /state
-  bind:
-    create_host_path: false
 
 x-tmp: &tmp "/tmp:rw,nosuid,nodev,size=256m,mode=1777"
 
@@ -114,6 +117,8 @@ services:
       - /volumes/models
       - /volumes/cpu-server
       - /volumes/vllm-models
+      - /volumes/data
+      - /volumes/state
     volumes:
       - type: bind
         source: ./docker/app/init-volumes.sh
@@ -129,6 +134,8 @@ services:
       - mdf-models:/volumes/models
       - mdf-cpu-server:/volumes/cpu-server
       - mdf-vllm-models:/volumes/vllm-models
+      - mdf-data:/volumes/data
+      - mdf-state:/volumes/state
 
   config:
     <<: *engine
@@ -158,12 +165,10 @@ services:
       - *env-file
       - mdf-settings:/run/mdf/settings
       # read-only: the identity of the archive is compared with the settings before any service opens it
-      - type: bind
-        source: ${MDF_COMPOSE_DATA:?run through make}
+      - type: volume
+        source: mdf-data
         target: /data
         read_only: true
-        bind:
-          create_host_path: false
 
   launcher:
     <<: *engine
@@ -333,6 +338,53 @@ services:
     <<: *cli
     stop_grace_period: 700s
 
+  # --- the archive and the state as files (profile `admin`, MFL053) ---------------------------------------------
+  # One-off containers of the image `engine` for `make backup`, `make restore`, `make backup-folders`, `make
+  # config-put`, `make config-get` and the looks of `make clean-archive` (scripts/env-preflight.sh). No network, no
+  # key, no Docker socket, no launcher and no settings: `mdf backup`, `mdf restore` and `mdf config` read no setting.
+  # Each mounts only the volumes it names: compose makes a named volume of the project only for a service that names
+  # it, and `docker compose run -v <name>:<path>` would mount a volume of that bare name, outside the project (MFL053,
+  # P5 step 1b). The folders of the host (a backup, the folder of the backups, a file of config-put) are given by
+  # the recipe with `-v`, each one alone.
+  #   admin          no volume: `mdf backup-folders` (a state folder of before) and `mdf restore --check`
+  #   admin-data     the archive volume, read-only: `mdf restore --inspect data`
+  #   admin-state    the state volume, read-only: `mdf restore --inspect state`
+  #   admin-archive  both, read-write: `mdf backup`, the write of `mdf restore`, `mdf config put|get`
+  admin: &admin
+    <<: *engine
+    profiles: [admin]
+    network_mode: none
+    mem_limit: ${MDF_COMPOSE_CLI_MEMORY:-4g}
+    memswap_limit: ${MDF_COMPOSE_CLI_MEMORY:-4g}
+    pids_limit: 64
+    restart: "no"
+    environment:
+      HOME: /tmp
+    tmpfs: [*tmp]
+    command: ["mdf", "--help"]
+
+  admin-data:
+    <<: *admin
+    volumes:
+      - type: volume
+        source: mdf-data
+        target: /data
+        read_only: true
+
+  admin-state:
+    <<: *admin
+    volumes:
+      - type: volume
+        source: mdf-state
+        target: /state
+        read_only: true
+
+  admin-archive:
+    <<: *admin
+    volumes:
+      - *data
+      - *state
+
   # --- the local GPU (profile `gpu`, MFL051 B): designed and tested with fake servers only -------------------------
   # `make gpu-prepare` once (the pinned vLLM image, 10-20 GB, and the pinned weights of Surya, 1.4 GB, into
   # mdf-vllm-models), then `make gpu-up`. vLLM runs with NO network: the front of gpu/local_front.py, in the same
@@ -429,3 +481,7 @@ volumes:
   mdf-cpu-server:
   # the weights of Surya for the local GPU (profile `gpu`): empty until `make gpu-prepare`
   mdf-vllm-models:
+  # the archive and the state (MFL053): removed only by `make clean-archive` (the archive, by its identifier) and by
+  # hand (the state); `make down` and `make clean` never name them
+  mdf-data:
+  mdf-state:

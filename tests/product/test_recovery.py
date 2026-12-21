@@ -162,10 +162,12 @@ with s.upload('x.pdf') as u:
         j = self.completed()
         first = self.s.bundle(j['id']); before = sizes(self.s.storage.root)
         with ThreadPoolExecutor(max_workers=4) as pool:
-            paths = list(pool.map(lambda _: self.s.bundle(j['id']), range(8)))
-        self.assertEqual(set(paths), {first}); self.assertEqual(before, sizes(self.s.storage.root))
+            opened = list(pool.map(lambda _: self.s.bundle(j['id']), range(8)))
+        for bundle in opened:
+            bundle.stream.close()
+        self.assertEqual({bundle.name for bundle in opened}, {first.name}); self.assertEqual(before, sizes(self.s.storage.root))
         self.assertFalse(list((self.s.storage.root/'downloads').glob('*.part')))
-        with zipfile.ZipFile(first) as z:
+        with first.stream as stream, zipfile.ZipFile(stream) as z:
             self.assertIsNone(z.testzip()); self.assertEqual(set(z.namelist()), {'source/document.pdf', 'result/document.md', 'manifest.json'})
             self.assertEqual(z.read('source/document.pdf'), PDF)
             self.assertEqual(json.loads(z.read('manifest.json'))['attempt_id'], j['attempt_id'])

@@ -405,7 +405,7 @@ class RealWorkerTests(unittest.TestCase):
             engine = json.loads((result / 'engine-result.json').read_text())
             self.assertEqual((engine['status'], engine['route']['converter']), ('complete', 'marker'))
             self.assertEqual(read_json(result, 'request.json')['engine_request']['ocr'], 'auto')
-            with zipfile.ZipFile(service.bundle(job['id'])) as z:
+            with service.bundle(job['id']).stream as stream, zipfile.ZipFile(stream) as z:
                 names = z.namelist()
                 document = next(n for n in names if n.endswith('document.md'))
                 self.assertIn("Native text of the synthetic page", z.read(document).decode())
@@ -431,7 +431,7 @@ class RealWorkerTests(unittest.TestCase):
             self.assertEqual((final['state'], final['bundle'], final['format']), ('completed', 'ready', 'docx'), final.get('error'))
             engine = json.loads((service.storage.root / service.storage.get(job['id'])['result_path'] / 'engine-result.json').read_text())
             self.assertEqual((engine['route']['converter'], engine['source']['name']), ('pandoc', 'letter.docx'))
-            with zipfile.ZipFile(service.bundle(job['id'])) as z:
+            with service.bundle(job['id']).stream as stream, zipfile.ZipFile(stream) as z:
                 names = z.namelist()
                 self.assertIn('source/document.docx', names)
                 self.assertIn('Native text of the synthetic letter', z.read('result/document.md').decode())

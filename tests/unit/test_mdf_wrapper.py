@@ -14,10 +14,14 @@ J.5.3, J.6; E-2), against a `docker` that is not there.
 - The installed file runs `bin/mdf` of the checkout it was installed from, and says so when that checkout was
   moved or removed (E-2).
 - MFL060 (plan r2 §3.2, §7.5; E-6): the user of the container is the identity of the daemon in use (`docker_identity`:
-  the user of the host on a normal daemon, `0:0` on a rootless one), and every command, `--help` and the two of the
-  archive included, runs only on the Docker daemon the archive is bound to: on another one, or without a binding,
-  the answer is one valid JSON line with `isolation_unavailable`, before any `compose run`. So is it (CNB-1) when the
-  daemon in use cannot be read or used, and with `invalid_setting` when a setting of the checkout is not valid.
+  the user of the host on a normal daemon, `0:0` on a rootless one). So is it (CNB-1) when the daemon in use cannot be
+  read or used, and with `invalid_setting` when a setting of the checkout is not valid.
+- MFL053 (App. C, E.3, E.4): every command, `--help` and the two of the archive included, runs only on the Docker
+  daemon the receipt of the checkout names (.docker-daemon), with the two volumes there (`daemon_receipt check`): on
+  another one, or without a receipt and the volumes, the answer is one valid JSON line with `isolation_unavailable`,
+  before any `compose run`; a receipt written again (the volumes are there) is said on stderr. `mdf backup` and
+  `mdf restore FOLDER` are the commands of the host (`backup_run`, `restore_run`), before that check; `mdf config`
+  runs without the launcher.
 
 The script runs for real, in a synthetic checkout, with `docker` replaced by a recorder and the user of the host
 given by `fake_host` (E-7): the same answers on a host and in a container of a rootless daemon.
@@ -51,6 +55,11 @@ case "$*" in
   "info --format {{.ID}}")
     [ -z "${FAKE_ID_FAILS:-}${FAKE_INFO_FAILS:-}" ] || denied
     echo "${FAKE_DAEMON_ID:-@DAEMON_ID@}" ;;
+  "volume inspect --format "*)
+    for last; do :; done
+    if [ -f "$FAKE_VOLUMES/$last" ]; then cat "$FAKE_VOLUMES/$last"
+    else echo "Error response from daemon: get $last: no such volume" >&2; exit 1; fi ;;
+  "ps -a -q --filter label="*) [ -z "${FAKE_UP:-}" ] || echo c1 ;;
   *" ps --status running -q launcher") [ "${FAKE_NO_LAUNCHER:-}" = 1 ] || echo "launcher-container" ;;
   *" run --rm "*) echo "ran in $(pwd)"; exit "${FAKE_EXIT:-0}" ;;
 esac
@@ -81,7 +90,9 @@ class Base(unittest.TestCase):
         (self.tools / "docker").write_text(DOCKER)
         (self.tools / "docker").chmod(0o755)
         host = fake_host.install(self.tools)
-        self.bind(DAEMON_ID)                                                    # the archive of the checkout, bound
+        self.volumes = self.base / "volumes"
+        self.volumes.mkdir()
+        self.bind(DAEMON_ID)                                                    # the receipt of the checkout
         self.log = self.base / "docker.log"
         self.socket = self.base / "docker.sock"
         server = socket.socket(socket.AF_UNIX)
@@ -90,18 +101,20 @@ class Base(unittest.TestCase):
         self.work = self.base / "my documents"
         self.work.mkdir()
         self.env = {"PATH": "%s:%s" % (self.tools, os.environ.get("PATH", "/usr/bin:/bin")), "HOME": str(self.base),
-                    "FAKE_LOG": str(self.log), "FAKE_SOCKET": str(self.socket), **host}
+                    "FAKE_LOG": str(self.log), "FAKE_SOCKET": str(self.socket), "FAKE_VOLUMES": str(self.volumes), **host}
 
     def bind(self, ident, text=None):
-        """`state/docker-daemon` of the checkout, as `make up` writes it (MFL060, plan r2 §7.2)."""
-        state = self.top / "state"
-        state.mkdir(mode=0o700, exist_ok=True)
-        path = state / "docker-daemon"
+        """The receipt of the checkout, as `make` writes it (MFL053, App. C.1), and its two volumes on the fake daemon
+        with the labels compose gives them (the project is the directory, `checkout`)."""
+        path = self.top / ".docker-daemon"
         path.write_text(text if text is not None else
-                        "# The Docker daemon of this archive and state: `make bind-daemon` moves them to another one.\n"
+                        "# The Docker daemon of the archive and the state of this checkout (its named volumes): "
+                        "`make bind-daemon` changes it.\n"
                         "id=%s\ncontext=rootless\nendpoint=unix:///run/user/1000/docker.sock\nbound=2026-12-09T10:00:00Z\n"
                         % ident)
         path.chmod(0o600)
+        for which in ("data", "state"):
+            (self.volumes / ("checkout_mdf-" + which)).write_text("checkout mdf-%s\n" % which)
 
     def mdf(self, *args, program=None, cwd=None, **env):
         done = subprocess.run([str(program or self.top / "bin" / "mdf"), *args], cwd=cwd or self.work,
@@ -175,6 +188,37 @@ class WrapperTests(Base):
                 done, calls = self.mdf(*command)
                 self.assertEqual(done.returncode, 0)
                 self.run_call(calls)
+
+    def test_config_runs_without_the_launcher(self):
+        """MFL053 (E.6): `mdf config put|get` writes or reads one file of config/ in the state; it converts nothing."""
+        for command in (("config", "put", "servers.json"), ("config", "get", "servers.json", "--out", "copy.json")):
+            with self.subTest(command=command[1]):
+                done, calls = self.mdf(*command, FAKE_NO_LAUNCHER="1")
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+                self.assertTrue(self.run_call(calls).endswith(" cli mdf %s --keys-file=/run/mdf/env %s"
+                                                              % (SETTINGS, " ".join(command))))
+                self.assertFalse([call for call in calls if " ps " in call])
+
+    def test_backup_and_restore_are_the_commands_of_the_host(self):
+        """MFL053 (E.3, E.4): `mdf backup` and `mdf restore FOLDER` run `backup_run` and `restore_run`, with the product
+        stopped; no launcher is asked for, and the one-off `cli` is never run. A restore is reached before the check
+        of the receipt (a first restore has none), with its folder made absolute from the current directory."""
+        done, calls = self.mdf("backup", FAKE_UP="1")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("backup: the product checkout is running on the Docker daemon in use: `make down` first", done.stderr)
+        self.assertFalse([call for call in calls if " run " in call or "launcher" in call])
+        (self.top / ".docker-daemon").unlink()
+        for name in os.listdir(self.volumes):
+            os.unlink(self.volumes / name)
+        done, calls = self.mdf("restore", "my backup")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("restore: %s is not a folder of yours" % (self.work / "my backup"), done.stderr)
+        self.assertFalse([call for call in calls if " run " in call or "launcher" in call])
+        for args in (("backup", "x"), ("restore",), ("restore", "a", "b"), ("restore", "")):
+            with self.subTest(args=args):
+                done, calls = self.mdf(*args)
+                self.assertEqual((done.returncode, json.loads(done.stderr)["code"]), (2, "invalid_setting"))
+                self.assertFalse([call for call in calls if " run " in call])
 
     def test_help_and_version_need_no_launcher(self):
         for argument in ("--help", "--version", "-h"):
@@ -279,24 +323,44 @@ class DaemonTests(Base):
     def test_every_command_on_another_daemon_is_refused_before_any_run(self):
         self.bind(OTHER_ID)
         for command in (("--help",), ("-h",), ("--version",), (), ("configure", "--storage-mib", "30000"),
-                        ("downgrade-storage", "--to-schema", "4"), ("convert", "a.pdf", "--out", "o"), ("routes",)):
+                        ("downgrade-storage", "--to-schema", "4"), ("convert", "a.pdf", "--out", "o"), ("routes",),
+                        ("config", "put", "servers.json")):
             with self.subTest(command=" ".join(command)):
                 error = self.refused(*command)
-                for text in (OTHER_ID, DAEMON_ID, "make bind-daemon CONFIRM=%s" % OTHER_ID):
+                for text in (OTHER_ID, DAEMON_ID, "make bind-daemon CONFIRM=%s" % OTHER_ID, "make backup there"):
                     self.assertIn(text, error)
+
+    def test_a_receipt_written_again_is_said_and_the_command_runs(self):
+        (self.top / ".docker-daemon").unlink()
+        done, calls = self.mdf("routes")
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(done.stderr.strip(), "receipt: written again for the Docker daemon %s (context rootless): the "
+                                              "volumes of this checkout are there." % DAEMON_ID)
+        self.run_call(calls)
+        self.assertIn("id=%s\n" % DAEMON_ID, (self.top / ".docker-daemon").read_text())
+
+    def test_without_the_volumes_on_the_daemon_in_use(self):
+        for name in os.listdir(self.volumes):
+            os.unlink(self.volumes / name)
+        self.assertIn("no archive on this daemon", self.refused("routes"))
+        (self.top / ".docker-daemon").unlink()
+        self.assertIn("make bind-daemon CONFIRM=new", self.refused("--help"))
 
     def test_every_reading_that_is_not_certain_is_refused(self):
         cases = ({"FAKE_ID_FAILS": "1"}, {"FAKE_DAEMON_ID": "a b"})
         for env in cases:
             with self.subTest(env=env):
                 self.refused("--help", **env)
-        # a file of the binding that is not one, or none at all: the same answer, one line of valid JSON
-        for text in ('id=%s\ncontext=ro"ot\\less\n' % OTHER_ID, "id=%s\nid=%s\n" % (DAEMON_ID, DAEMON_ID), "\x01\n"):
+        # a receipt that is not one, or none at all without the volumes: the same answer, one line of valid JSON
+        for text in ('id=%s\ncontext=ro"ot\\less\n' % OTHER_ID, "id=%s\nid=%s\n" % (DAEMON_ID, DAEMON_ID), "\x01\n",
+                     "id=%s\nrestoring=../x\n" % DAEMON_ID):
             with self.subTest(text=text):
                 self.bind(DAEMON_ID, text=text)
                 self.refused("configure", "--storage-mib", "30000")
-        (self.top / "state" / "docker-daemon").unlink()
-        self.assertIn("make bind-daemon", self.refused("--version"))
+        (self.top / ".docker-daemon").unlink()
+        for name in os.listdir(self.volumes):
+            os.unlink(self.volumes / name)
+        self.assertIn("make bind-daemon CONFIRM=new", self.refused("--version"))
 
     COMMANDS = (("--help",), ("convert", "a.pdf", "--out", "o"))
 
@@ -368,6 +432,11 @@ class InstallTests(Base):
         self.assertEqual(calls, [])
         again, installed = self.install(checkout=moved)                         # installed again from the new place
         self.assertEqual(again.returncode, 0)
+        # MFL053: the compose project is the name of the directory, and so are its volumes
+        ran, calls = self.mdf("routes", program=installed)
+        self.assertIn("no archive on this daemon (no volume moved_mdf-data", ran.stderr)
+        for which in ("data", "state"):
+            (self.volumes / ("moved_mdf-" + which)).write_text("moved mdf-%s\n" % which)
         ran, calls = self.mdf("routes", program=installed)
         self.assertEqual((ran.returncode, ran.stdout.strip()), (0, "ran in %s" % moved))
         shutil.rmtree(moved)                                                    # the checkout is gone

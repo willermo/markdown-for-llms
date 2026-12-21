@@ -284,13 +284,13 @@ class RequirementsTests(unittest.TestCase):
         _, rp = runpod()
         ep = servers.endpoint("rp", {"kind": "runpod", "url": "https://ep1.api.runpod.ai", "rate_usd_per_s": "0.0002"})
         self.assertEqual(rp.requirements(self.settings(), [], None), [
-            {"name": "the endpoint of the GPU preset", "where": "state/config/servers.json", "kind": "servers.json"},
+            {"name": "the endpoint of the GPU preset", "where": "make config-put FILE=servers.json", "kind": "servers.json"},
             {"name": "RUNPOD_API_KEY", "where": ".env", "kind": "key"},
             {"name": "MDF_GPU_CAP_USD_RUNPOD", "where": ".env", "kind": "setting"}])
         self.assertEqual(rp.requirements(self.settings(gpu_cap_usd_runpod="1.5"), ["RUNPOD_API_KEY"], ep), [])
         local = adapters.of_endpoint("local", servers.endpoint("l", {"kind": "gpu", "socket": "/s"}))
         self.assertEqual(local.requirements(self.settings(), [], None), [
-            {"name": "the endpoint of the GPU preset", "where": "state/config/servers.json", "kind": "servers.json"}])
+            {"name": "the endpoint of the GPU preset", "where": "make config-put FILE=servers.json", "kind": "servers.json"}])
         remote = adapters.of_endpoint("remote", servers.endpoint("r", {"kind": "user", "url": "https://h",
                                                                        "key_env": ["GPU_SERVER_KEY"]}))
         self.assertEqual([r["name"] for r in remote.requirements(self.settings(), [], None)][1:], ["GPU_SERVER_KEY"])

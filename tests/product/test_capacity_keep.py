@@ -56,7 +56,7 @@ class KeepTests(unittest.TestCase):
         self.assertEqual((self.records(), self.committed()), ([".json"], BUDGET))
         self.assertEqual(self.owners(), ([TOKEN], []))
         # a request that fits only without the kept budget is refused
-        with self.assertRaisesRegex(StorageError, "quota exceeded"):
+        with self.assertRaisesRegex(StorageError, "Storage quota of the archive"):
             self.storage.capacity(self.settings.storage_mib * capacity.MIB - self.committed() + 1)
         # and no change of the configuration passes while it is there (storage.py: quiesce)
         with self.assertRaisesRegex(StorageError, "reconcile interrupted operations first"):

@@ -44,7 +44,7 @@ from . import presets, providers
 
 HEALTH = ("ok", "starting", "unhealthy", "unknown")
 READ_TIMEOUT_S = 5.0                # a reading of a GPU of the user: at most this long
-ENV_FILE, SERVERS_FILE = ".env", "state/config/servers.json"
+ENV_FILE, SERVERS_FILE = ".env", "make config-put FILE=servers.json"   # MFL053: config/ of the state volume
 
 
 def reading(armed, busy, running, workers, health, read_at=None):

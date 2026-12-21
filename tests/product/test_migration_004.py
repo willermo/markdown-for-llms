@@ -1,8 +1,8 @@
 """Database schema 4 (MFL023 A4, C-B4 of the plan r1, C-R2-NB1 of the plan r2): the conversion presets of the users and
-their default, with a return to schema 3 or 2 (`mdf downgrade-storage --to-schema N`, 2 by default). An archive of
-schema 3 as fe6b952 leaves it goes up once, also with concurrent openers, and comes back to 3 with the same catalog as
-a new archive of schema 3 and identity.json byte for byte; the checks of every level crossed run before any change; the
-runs of schema 2 (the 13 options of Marker 1) pass the check of 4 to 3 through `stored_options`."""
+their default, with a return to schema 3 (`mdf downgrade-storage --to-schema N`; the return to 2 is gone since MFL053,
+MFL018 (c)). An archive of schema 3 as fe6b952 leaves it goes up once, also with concurrent openers, and comes back to
+3 with the same catalog as a new archive of schema 3 and identity.json byte for byte; the checks of every level
+crossed run before any change."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 import io
@@ -22,10 +22,6 @@ from markdown_for_llms.settings import Settings
 from markdown_for_llms.storage import Storage, StorageError
 
 MIGRATIONS = Path(__file__).parents[2] / "markdown_for_llms" / "migrations"
-V2_OPTIONS = dict(use_llm=False, force_ocr=True, strip_existing_ocr=False, disable_image_extraction=False,
-                  paginate_output=True, pdftext_workers=1, layout_batch_size=1, recognition_batch_size=1,
-                  detection_batch_size=1, table_rec_batch_size=1, ocr_error_batch_size=1,
-                  lowres_image_dpi=96, highres_image_dpi=192)
 V3_OPTIONS = {"route": None, "ocr": "auto", "lang": None, "datalab_mode": None, "transit_confirmed": False}
 
 
@@ -55,14 +51,14 @@ class Base(unittest.TestCase):
         self.root = Path(self.settings.data_root)
 
     def make(self, schema, options=V3_OPTIONS):
-        """An archive as an earlier version leaves it: schema 3 as fe6b952 creates it (migrations 001-003, an identity
-        of schema 3 without history), or schema 2 (001-002, the identity of schema 2), one failed run."""
-        from test_storage_identity import v2_identity
+        """An archive as an earlier version leaves it: the database of `schema` (3 or later; 3 as fe6b952 creates it,
+        migrations 001-003), an identity of schema 3 without history, one failed run."""
+        self.assertGreaterEqual(schema, 3)
         self.root.mkdir(mode=0o700)
         for name in ("sources", "attempts", "results", "staging", "downloads", "operations"):
             (self.root / name).mkdir(mode=0o700)
         storage_id = uuid.uuid4().hex
-        config = self.settings.identity() if schema == 3 else v2_identity(self.settings)
+        config = self.settings.identity()
         (self.root / "identity.json").write_text(json.dumps({"id": storage_id, "config": config}))
         conn = sqlite3.connect(self.root / "archive.sqlite3")
         conn.executescript(sql(*["%03d" % n for n in range(1, schema + 1)]))
@@ -105,7 +101,7 @@ class SchemaFourTests(Base):
     def test_a_new_archive_is_born_at_schema_4(self):
         self.open()
         snap = self.snapshot()
-        self.assertEqual((storage.SCHEMA, snap[1]), (5, 5))                # MFL023 B4: the current schema is 5
+        self.assertEqual(snap[1], storage.SCHEMA)                          # the current schema (6 since MFL053)
         self.assertEqual(snap[2], fresh(*CURRENT))
 
     def test_a_schema_3_archive_goes_up_once_and_back_to_3(self):
@@ -133,16 +129,16 @@ class SchemaFourTests(Base):
                                            "config": self.settings.identity(), "schema": 3}))
         down = self.snapshot()
         self.assertEqual((down[0], down[1], down[2], down[3]), (before[0], 3, fresh("001", "002", "003"), before[3]))
-        # already at 3: nothing changes; under 3 is refused, and so is a target outside 2..SCHEMA-1
+        # already at 3: nothing changes; a target outside 3..SCHEMA-1 is refused, 2 included (MFL018 (c))
         Storage.downgrade(self.settings, self.settings.identity(), 3)
         self.assertEqual(self.snapshot(), down)
-        for to in (1, storage.SCHEMA, storage.SCHEMA + 1, True, "3"):
+        for to in (1, 2, storage.SCHEMA, storage.SCHEMA + 1, True, "3"):
             with self.subTest(to=to):
                 with self.assertRaisesRegex(StorageError, "Downgrade target"):
                     Storage.downgrade(self.settings, self.settings.identity(), to)
         self.assertEqual(self.snapshot(), down)
-        # the archive born at schema 3 has no identity of schema 2 to return to
-        with self.assertRaisesRegex(StorageError, "not upgraded from schema 2"):
+        # under the target of the default (the schema before the current one) is refused
+        with self.assertRaisesRegex(StorageError, "already under schema %d" % (storage.SCHEMA - 1)):
             Storage.downgrade(self.settings, self.settings.identity())
         self.assertEqual(self.snapshot(), down)
 
@@ -159,43 +155,14 @@ class SchemaFourTests(Base):
                 args = (json.dumps(dict(V3_OPTIONS, preset="quality-now")),) if "?" in statement else ()
                 self.execute(statement, *args)
                 before = self.snapshot()
-                for to in (3, 2):
-                    with self.assertRaisesRegex(StorageError, message if to == 3 else "Downgrade unavailable"):
-                        Storage.downgrade(self.settings, self.settings.identity(), to)
-                    self.assertEqual(self.snapshot(), before)
+                with self.assertRaisesRegex(StorageError, message):
+                    Storage.downgrade(self.settings, self.settings.identity(), 3)
+                self.assertEqual(self.snapshot(), before)
                 self.execute("DELETE FROM conversion_presets")
                 self.execute("DELETE FROM user_settings")
                 self.execute("UPDATE runs SET options=?", json.dumps(V3_OPTIONS))
         self.execute("INSERT INTO user_settings VALUES ('local',NULL,0)")      # no default: nothing to lose
         self.assertEqual(Storage.downgrade(self.settings, self.settings.identity(), 3)["schema"], 3)
-
-    def test_runs_of_schema_2_pass_the_check_of_4_to_3(self):
-        from test_storage_identity import v2_identity
-        self.make(2, V2_OPTIONS)
-        before = self.snapshot()
-        self.open()
-        self.assertEqual(self.snapshot()[1], storage.SCHEMA)
-        self.assertEqual(Storage.downgrade(self.settings, self.settings.identity(), 3)["schema"], 3)
-        mid = self.snapshot()
-        self.assertEqual((mid[1], mid[2], mid[3]), (3, fresh("001", "002", "003"), before[3]))
-        self.assertEqual(json.loads(mid[0])["config"], self.settings.identity())    # 4 to 3: the identity stays
-        code, out = self.downgrade_cli()                                             # the default: 2
-        self.assertEqual((code, out["schema"], out["config"]), (0, 2, v2_identity(self.settings)))
-        self.assertEqual(self.snapshot()[1:], (2, fresh("001", "002"), before[3]))
-
-    def test_from_4_to_2_in_one_command(self):
-        from test_storage_identity import v2_identity
-        self.make(2, V2_OPTIONS)
-        before = self.snapshot()
-        self.open()
-        code, out = self.downgrade_cli("--to-schema", "2")
-        self.assertEqual((code, out["schema"], out["config"]), (0, 2, v2_identity(self.settings)))
-        after = self.snapshot()
-        self.assertEqual(after[1:], (2, fresh("001", "002"), before[3]))
-        self.assertEqual([e["reason"] for e in json.loads(after[0])["history"]], ["identity-v3", "downgrade-v2"])
-        with self.assertRaisesRegex(StorageError, "already under schema 3"):
-            Storage.downgrade(self.settings, v2_identity(self.settings), 3)
-        self.assertEqual(self.snapshot(), after)
 
     def test_an_interrupted_upgrade_to_4_is_completed_by_the_next_opening(self):
         self.make(3)

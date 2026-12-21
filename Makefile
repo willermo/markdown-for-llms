@@ -4,8 +4,9 @@
 # Requirements: git, make and Docker Engine 26 or newer (cgroup v2), normal or rootless (MFL060), with the buildx and
 # compose plugins, reachable by your user through a local socket. Nothing here needs a Python of the host.
 #
-# The product: `cp .env.example .env`, edit it, `make up`. The archive is ./data and the state ./state
-# (MDF_COMPOSE_DATA, MDF_COMPOSE_STATE in `.env`); `make down` stops everything and keeps both, with the weights.
+# The product: `cp .env.example .env`, edit it, `make up`. The archive and the state are the named volumes
+# <project>_mdf-data and <project>_mdf-state of the Docker daemon the receipt of this checkout names (.docker-daemon,
+# MFL053); `make down` stops everything and keeps both, with the weights. `make backup` and `make restore` move them.
 .DEFAULT_GOAL := help
 SHELL := /bin/sh
 # this Makefile, one argument even on a path with spaces (`make help`)
@@ -36,8 +37,12 @@ COMPOSE := docker compose --env-file /dev/null
 TOOLS := $(COMPOSE) --profile tools
 # every recipe of the product starts here: the functions of the preflight and what compose.yaml interpolates
 PRODUCT = set -eu; . scripts/env-preflight.sh; compose_environment "$(ENV)"
-# every recipe that mounts the archive or the state: on the Docker daemon the archive is bound to (MFL060)
-BOUND = $(PRODUCT); daemon_binding check
+# `make down` and `make clean` go on with the old lines MDF_COMPOSE_DATA and MDF_COMPOSE_STATE of the env file, and say
+# so; every other recipe stops on them (MFL053, E4)
+STOPPING = set -eu; . scripts/env-preflight.sh; compose_environment "$(ENV)" warn
+# every recipe that mounts the archive or the state: on the Docker daemon the receipt of the checkout names, with the
+# two volumes there (MFL053)
+BOUND = $(PRODUCT); daemon_receipt check
 # The `config` step as a gate, before any service is started or created again: it validates the env file and
 # compares its settings with the identity of the archive. A service refused by its archive would leave with 1 and
 # compose would start it again for ever; here the command stops instead, with the reason and the way out. When it
@@ -57,9 +62,13 @@ BENCH ?= run --level quick
 BIN ?= $(HOME)/.local/bin
 # seconds `make up` waits for the first heartbeat of the worker
 UP_WAIT ?= 180
+# The arguments of `make restore BACKUP=`, `make backup-folders STATE=`, `make config-put FILE=` and `make config-get
+# NAME= OUT=`: from the command line alone, never from a variable of the environment with the same name
+GIVEN = $(if $(filter command line,$(origin $(1))),$($(1)))
 
 .PHONY: help builder images test check test-components up down restart rebuild status logs prepare install-cli bench clean clean-archive \
-	gpu-prepare gpu-up gpu-down server-prepare server-up server-down runpod runpod-session run-tool run-tool-tests bind-daemon
+	gpu-prepare gpu-up gpu-down server-prepare server-up server-down runpod runpod-session run-tool run-tool-tests bind-daemon \
+	backup restore backup-folders config-put config-get
 
 help: ## list the commands
 	@awk -F':.*## ' '/^[a-z][a-z-]*:.*## / { printf "  make %-16s %s\n", $$1, $$2 }' "$(THIS_MAKEFILE)"
@@ -77,13 +86,15 @@ images: builder ## build the images mdf-app:engine and mdf-app:dev from this wor
 # `make up`, in order, each step skipping what is already done and verified:
 #   1. preflight: the host (an ordinary user, Docker Engine 26+, cgroup v2, a local socket), the env file on its
 #      original path (a link, another type or another owner stop here; another mode becomes 0600, and it is said),
-#      the folders of the archive and of the state, made by the user, and the Docker daemon they are bound to
-#      (state/docker-daemon: a new archive is bound to the daemon in use, one made before by `make bind-daemon`);
+#      and the receipt of the Docker daemon (.docker-daemon, MFL053): the archive and the state are on the daemon it
+#      names, or the command stops with the ways out; the first start on a daemon is said once, with
+#      `make bind-daemon CONFIRM=new`;
 #   2. the images `engine` and `api`, built from this working copy with the capped builder of the Docker context in
 #      use (layers from the cache);
 #   3. the access to the Docker socket with the identity the launcher will have (`docker_identity`: the user and the
 #      group of the socket, or 0:0 of a rootless daemon): refused here, with the reason, in place of a launcher that
-#      restarts forever;
+#      restarts forever; then `init`, which makes the volumes missing (one line for each new one: its name, the context
+#      and the daemon) and gives their roots to the user;
 #   4. `init` and `config`: an env file the services or the archive would refuse stops here, with the reason,
 #      before anything is started;
 #   5. `make prepare`: the toolchain image and the weights of the Marker route;
@@ -102,8 +113,7 @@ up: ## start the product: preflight, images, toolchain and weights, then the ser
 	  owner) echo "up: $(ENV) belongs to another user" >&2; exit 1 ;; \
 	esac; \
 	compose_environment "$(ENV)"; \
-	archive_folders || { echo "up: stopped at the folders of the archive and of the state" >&2; exit 1; }; \
-	daemon_binding up || { echo "up: stopped at the Docker daemon of the archive" >&2; exit 1; }; \
+	daemon_receipt up || { echo "up: stopped at the receipt of the Docker daemon of the archive" >&2; exit 1; }; \
 	echo "== images"; \
 	mdf_builder=$$(docker_builder "$(BUILDER_GIVEN)"); \
 	$(BUILD) --target engine -t $(IMAGE):engine .; \
@@ -112,6 +122,10 @@ up: ## start the product: preflight, images, toolchain and weights, then the ser
 	$(COMPOSE) run --rm --no-deps -T launcher /opt/mdf/venv/bin/python -I -B -m markdown_for_llms.launcher check \
 	  --docker=/run/docker.sock \
 	  || { echo "up: the launcher would not reach the Docker socket $$MDF_COMPOSE_DOCKER_SOCKET (group $$MDF_COMPOSE_DOCKER_GID) as your user; nothing was started" >&2; exit 1; }; \
+	echo "== volumes"; \
+	$(COMPOSE) run --rm --no-deps -T init > /dev/null \
+	  || { echo "up: init did not prepare the volumes (above): nothing was started" >&2; exit 1; }; \
+	volumes_made || { echo "up: stopped at the volumes of the archive and of the state" >&2; exit 1; }; \
 	echo "== settings"; \
 	refused=$$($(GATE) 2> /dev/null) || { echo "$$refused" >&2; echo "up: the env file is refused (above): nothing was started" >&2; exit 1; }; \
 	$(MAKE) --no-print-directory prepare ENV="$(ENV)" PREPARE="$(PREPARE)" CPU_SERVER="$(CPU_SERVER)" BUILDER="$(BUILDER_GIVEN)"; \
@@ -126,7 +140,7 @@ up: ## start the product: preflight, images, toolchain and weights, then the ser
 	  sleep 2; waited=$$((waited + 2)); \
 	done; \
 	restart_report || echo "up: a service above left and Docker started it again (it does so for ever when the service leaves with an error): \`make logs SERVICE=...\`"; \
-	echo "up: ready at $$url (archive $$MDF_COMPOSE_DATA)"; \
+	echo "up: ready at $$url (archive: volume $${COMPOSE_PROJECT_NAME}_mdf-data, context $$mdf_context)"; \
 	$(MAKE) --no-print-directory status ENV="$(ENV)"
 
 prepare: ## the toolchain image and the weights of the Marker route (PREPARE=--no-cache builds again; CPU_SERVER=1 adds the local CPU server, 1.4 GB)
@@ -152,7 +166,7 @@ restart: ## create the services again (after a change of .env); no build, no dow
 	$(COMPOSE) up -d --force-recreate --no-build --remove-orphans
 
 down: ## stop the product, the local GPU with it; the archive, the state and the weights stay
-	@$(PRODUCT); \
+	@$(STOPPING); \
 	$(TOOLS) --profile gpu down --remove-orphans; \
 	docker ps -a -q --filter "label=mdf.project=$$COMPOSE_PROJECT_NAME" | while read -r child; do \
 	  docker container rm -f "$$child" > /dev/null 2>&1 || true; done
@@ -195,7 +209,7 @@ bench: ## run the bench of the local routes in a container (BENCH="..." gives ot
 ARGS ?=
 DIR ?=
 TOOL ?=
-DRIVERS_READY = set -eu; . scripts/env-preflight.sh; gpu_env_ready "$(ENV)"; compose_environment "$(ENV)"; daemon_binding check; gpu_drivers_ready
+DRIVERS_READY = set -eu; . scripts/env-preflight.sh; gpu_env_ready "$(ENV)"; compose_environment "$(ENV)"; daemon_receipt check; gpu_drivers_ready
 runpod: ## RunPod endpoints and volumes of the GPU presets, after make up (ARGS="create --preset NAME --name N --dry-run")
 	@$(DRIVERS_READY); \
 	drivers_run drivers python -I -B -m markdown_for_llms.gpu.driver_entry runpod \
@@ -230,7 +244,7 @@ install-cli: ## put `mdf` on your PATH: a small file in BIN (default ~/.local/bi
 # What the services rebuild by themselves: the containers, the networks and the volumes of work. The archive,
 # the state and the weights are never named here.
 clean: ## remove the containers, the networks and the work volumes of the product; never the archive, the state or the weights
-	@$(PRODUCT); \
+	@$(STOPPING); \
 	$(TOOLS) --profile gpu down --remove-orphans; \
 	docker ps -a -q --filter "label=mdf.project=$$COMPOSE_PROJECT_NAME" | while read -r child; do \
 	  docker container rm -f "$$child" > /dev/null 2>&1 || true; done; \
@@ -238,28 +252,38 @@ clean: ## remove the containers, the networks and the work volumes of the produc
 	  docker volume rm "$${COMPOSE_PROJECT_NAME}_$$volume" > /dev/null 2>&1 || true; done; \
 	echo "clean: kept the archive, the state and the volumes of the weights"
 
-# The archive is the documents of the user: it goes only by its own identifier, read from the archive itself,
-# and only with the product stopped.
-clean-archive: ## delete the archive (CONFIRM=<id of the archive>, with the product stopped); the state and the weights stay
-	@$(BOUND); \
-	identity="$$MDF_COMPOSE_DATA/identity.json"; \
-	[ -f "$$identity" ] && [ ! -L "$$MDF_COMPOSE_DATA" ] || { echo "clean-archive: no archive at $$MDF_COMPOSE_DATA" >&2; exit 1; }; \
-	id=$$(sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{32\}\)".*/\1/p' "$$identity" | head -n 1); \
-	[ -n "$$id" ] || { echo "clean-archive: the identifier of the archive cannot be read" >&2; exit 1; }; \
-	if [ "$(CONFIRM)" != "$$id" ]; then \
-	  echo "clean-archive: this deletes the archive $$MDF_COMPOSE_DATA with every document in it." >&2; \
-	  echo "               To confirm: make clean-archive CONFIRM=$$id" >&2; exit 1; fi; \
-	if [ -n "$$($(TOOLS) ps -q)" ]; then echo "clean-archive: the product is running: \`make down\` first" >&2; exit 1; fi; \
-	rm -rf -- "$$MDF_COMPOSE_DATA"; \
-	echo "clean-archive: removed $$MDF_COMPOSE_DATA"
+# The archive is the documents of the user: its volume goes only by the identifier of its archive, read from the volume
+# itself, and only with the product stopped; the state volume never (it is removed by hand, after a backup). After a
+# restore that is not finished, CONFIRM is the one the restore names, and only the volumes that restore found empty
+# go (MFL053, E9).
+clean-archive: ## delete the archive volume (CONFIRM=<id of the archive>, with the product stopped); the state and the weights stay
+	@$(PRODUCT); clean_archive_run "$(CONFIRM)" "$(BUILDER_GIVEN)"
 
-# An archive and its state belong to one Docker daemon (MFL060): state/docker-daemon names it, and every command that
-# mounts them stops on another daemon. `make up` binds a new archive to the daemon in use; this binds one made before,
-# or moves one to the daemon in use, once, with the product stopped on both (`DOCKER_CONTEXT=<the other one> make down`
-# first): with the ID bound now as CONFIRM when it moves.
-bind-daemon: ## bind the archive and the state to the Docker daemon in use, with the product stopped (CONFIRM=<the ID bound now>)
-	@set -eu; . scripts/env-preflight.sh; gpu_env_ready "$(ENV)"; compose_environment "$(ENV)"; archive_folders; \
-	daemon_binding bind "$(CONFIRM)"
+# The archive and the state are on one Docker daemon (MFL053): the receipt of the checkout (.docker-daemon) names it,
+# and every command that mounts them stops on another daemon, with the ways out. `CONFIRM=new` on the first start of
+# this checkout on a daemon (no receipt); `CONFIRM=<the ID the receipt names>` to use the daemon in use from now on,
+# without the data of the other (to bring them: `make backup` there, `make restore` here). The product stopped.
+bind-daemon: ## the Docker daemon in use for the archive and the state of this checkout, with the product stopped (CONFIRM=new, or CONFIRM=<the ID of the receipt>)
+	@set -eu; . scripts/env-preflight.sh; gpu_env_ready "$(ENV)"; compose_environment "$(ENV)"; \
+	daemon_receipt bind "$(CONFIRM)"
+
+# Backups and restores (MFL053): plain folders of files under MDF_COMPOSE_BACKUP_DIR (./backups, ignored by git), each
+# with manifest.json and SHA256SUMS, written as <name>.partial and renamed when verified. Nothing rotates them: old ones
+# are removed by hand. The containers are those of the profile `admin` (compose.yaml): no network, no key, no socket.
+backup: ## a backup of the archive and the state into MDF_COMPOSE_BACKUP_DIR (./backups), with the product stopped; it prints its folder
+	@$(PRODUCT); backup_run "$(BUILDER_GIVEN)"
+
+restore: ## a backup into the volumes of this checkout, absent or empty (BACKUP=<its folder>), with the product stopped; it resumes one not finished
+	@$(PRODUCT); restore_run "$(call GIVEN,BACKUP)" "$(BUILDER_GIVEN)"
+
+backup-folders: ## only to move from the folders of before: a backup of a state folder (STATE=./state), for make restore
+	@$(PRODUCT); backup_folders_run "$(call GIVEN,STATE)" "$(BUILDER_GIVEN)"
+
+config-put: ## servers.json or a CA file <name>.pem into config/ of the state volume (FILE=...); make restart applies it
+	@$(PRODUCT); config_put "$(call GIVEN,FILE)" "$(BUILDER_GIVEN)"
+
+config-get: ## a file of config/ of the state volume into a new file of yours (NAME=servers.json OUT=...)
+	@$(PRODUCT); config_get "$(call GIVEN,NAME)" "$(call GIVEN,OUT)" "$(BUILDER_GIVEN)"
 
 # --- the GPUs of the user (MFL051 B): designed and tested with fake servers only --------------------------------
 # The local GPU is the profile `gpu` of compose.yaml, next to the product: `make gpu-prepare` once (the vLLM image,

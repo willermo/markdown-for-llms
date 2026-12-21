@@ -370,6 +370,13 @@ def endpoint(name, raw, presets=None):
     return Endpoint(name, fields)
 
 
+def shape(doc):
+    """The shape of the document of a servers file, as `load` reads it: an object with `default` and `servers`
+    alone, `servers` an object; `server_not_configured` otherwise. `config_files.validate` checks it too (MFL053)."""
+    if not isinstance(doc, dict) or set(doc) - {"default", "servers"} or not isinstance(doc.get("servers"), dict):
+        raise _bad("servers file: {\"default\": NAME, \"servers\": {NAME: {...}}}")
+
+
 def load(path=None, name=None, environ=None, presets=None, host_loopback=True):
     """The endpoint `name` (default: the file's `default`) of the file `path` (default:
     `default_path()`); `server_not_configured` when the file, the entry or a field is missing or
@@ -395,8 +402,7 @@ def load(path=None, name=None, environ=None, presets=None, host_loopback=True):
         doc = json.loads(data)
     except ValueError:
         raise _bad("servers file: not JSON") from None
-    if not isinstance(doc, dict) or set(doc) - {"default", "servers"} or not isinstance(doc.get("servers"), dict):
-        raise _bad("servers file: {\"default\": NAME, \"servers\": {NAME: {...}}}")
+    shape(doc)
     named = [e.get("preset") for e in doc["servers"].values() if isinstance(e, dict) and "preset" in e]
     if len(named) != len({json.dumps(p, sort_keys=True) for p in named}):
         raise _bad("servers file: two endpoints with the same GPU preset")

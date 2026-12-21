@@ -42,9 +42,11 @@ from pathlib import Path
 from contextlib import contextmanager
 import json
 import os
+import re
 import shutil
 import sqlite3
 import logging
+import stat
 import time
 import uuid
 
@@ -59,7 +61,8 @@ from .engine.formats import extension_of
 from .engine.progress import finishing
 from .files import identify, make_directory, open_file, read_json, rename, sync_directory, write_json, sync_tree, corruption, relative, IntegrityError, MetadataError, decode_json, publication_barrier, directory, FileSafetyError, json_bytes
 from .references import inspect
-from .services import Refused, Service, ReadUnavailable, job_options, source_format, stored_manifest, stored_options, publication_budget
+from .services import Refused, Service, ReadUnavailable, conversion_room, job_options, remove_entry, source_format, stored_manifest, stored_options, publication_budget
+from .capacity import UnsafeEntry, archive_sizes, records
 from .storage import StorageError, CapacityError
 
 MAX_ISSUES = 200                 # engine problems listed in the manifest; all of them are counted
@@ -67,6 +70,19 @@ MANIFEST_LIMIT = 1048576         # the JSON limit of files.decode_json
 READY_SECONDS = 60               # how long a check of the availability of the converters holds
 ENGINE_FILES = ("engine-out", "engine-work")
 KEPT_SECONDS = 5.0               # how often the worker asks again for an attestation it did not get
+# worker.lock (MFL009 I002): a reading of the API holds it shared for an instant; a worker that starts waits for it
+EXCLUSIVE_SECONDS = 2.0
+EXCLUSIVE_STEP = 0.05
+UNSAFE_ENTRY = "storage_unsafe_entry"   # the code of the readiness of a worker held by an unsafe entry (MFL009 I003)
+UNSAFE_TEXT = ("Unsafe entry in the archive: %s is not a folder or a file of the archive (a link, a special file or a "
+               "hard link); no job is taken until it is removed, then the worker goes on by itself")
+HELD_TEXT = ("Publication held: unsafe entry in the archive: %s; remove it and the worker completes this same run by "
+             "itself")
+# The sweep of the archive (MFL053, plan r2 App. F.3): at the start, then at most once an hour, 100 runs a turn
+SWEEP_SECONDS = 3600
+SWEEP_BATCH = 100
+# the scratch of the probe of a worker: `staging/worker-<token>`, `-<n>` for a probe repeated (D2)
+PROBE_NAME = re.compile(r"worker-([0-9a-f]{32})(-[0-9]+)?")
 
 
 class Unattested(StorageError):
@@ -226,9 +242,8 @@ def source_name(name, source_path):
 
 
 def engine_request(options, attempt, fmt=None, cap_usd="0", settings=None):
-    """The request of the engine for the stored options of a run (`services.stored_options`: a
-    run of schema 2 maps `force_ocr` to `ocr: force`; `strip_existing_ocr` has no equivalent and
-    is dropped, D3 of MFL032: an existing OCR layer is set aside by the engine itself). With `fmt`
+    """The request of the engine for the stored options of a run (`services.stored_options`; the
+    options of Marker 1 of a run of schema 2 are no longer mapped, MFL018 (c)). With `fmt`
     the options are validated again by `services.job_options`, the function of the API, with the
     settings of the instance (EngineError or `Refused` when refused); the Datalab route gets the
     confirmed transit of the job and the cap of the settings; the GPU route (MFL023 B3) its server
@@ -323,6 +338,7 @@ class Worker:
         take_gpu_keys(settings)
         self.launcher_instance = None    # the launcher the probe ran against (`hello`: `instance`)
         self.probes = 0
+        self.unsafe = None               # an unsafe entry of the archive that holds the worker (MFL009 I003)
         self._code = None                # the code this process runs (`containers.identity`), read once
         self.key_details = {}            # {converter: what to do about its key}, never a value
         self._refresh_seen = self.service.routes_refresh_asked()      # a request older than this worker is its start
@@ -330,6 +346,7 @@ class Worker:
         # the GPU sessions (MFL023 B4): `gpu` gives the tests the command of the children, the clocks and the follower
         self.gpu = lifecycle.Manager(self, **(gpu or {}))
         self._gpu_job = None
+        self._swept_at = None            # the last sweep of the archive (`sweep`), monotonic
 
     def datalab_key(self):
         """The key of Datalab, read now from the keys file (`datalab_key_unsafe`, `datalab_key_missing`)."""
@@ -427,15 +444,27 @@ class Worker:
 
     @contextmanager
     def exclusive(self):
+        """worker.lock, held exclusively by the one worker of the archive. A reading of the API holds it shared for an
+        instant (MFL009 I002): the worker tries again every EXCLUSIVE_STEP for EXCLUSIVE_SECONDS, then leaves."""
         if self._worker_locked:
             yield
             return
-        with self.storage.lock('worker.lock', blocking=False):
-            self._worker_locked = True
+        deadline = time.monotonic() + EXCLUSIVE_SECONDS
+        while True:
+            lock = self.storage.lock('worker.lock', blocking=False)
             try:
-                yield
-            finally:
-                self._worker_locked = False
+                lock.__enter__()
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise StorageError('Worker stopped: another worker holds worker.lock') from None
+                time.sleep(EXCLUSIVE_STEP)
+        self._worker_locked = True
+        try:
+            yield
+        finally:
+            self._worker_locked = False
+            lock.__exit__(None, None, None)
 
     def heartbeat(self, readiness=None):
         """Record the worker alive with its readiness (a JSON object: `ready`, `message`, the
@@ -538,6 +567,9 @@ class Worker:
                         self.complete_publication(row, manifest, moved=moved)
                     continue
                 except (OSError, ValueError, KeyError, TypeError) as exc:
+                    if self.outside(row, exc):
+                        self.hold(row, exc)
+                        continue
                     if not corruption(exc):
                         self.defer_publication(row, exc)
                         continue
@@ -588,17 +620,18 @@ class Worker:
         return bool(current["cancel"])
 
     def commitment(self, row):
-        return self.committed(row['attempt_id'], (2 * self.settings.output_mib + self.settings.log_mib + 1) * 1048576,
-                              ('attempts/' + row['attempt_id'], 'results/' + row['attempt_id']))
+        # the space of one conversion, of the user of the run (MFL053, E2): the job in the queue held no budget
+        return self.committed(row['attempt_id'], conversion_room(self.settings),
+                              ('attempts/' + row['attempt_id'], 'results/' + row['attempt_id']), owner=row['owner'])
 
     @contextmanager
-    def committed(self, attempt, budget, paths):
+    def committed(self, attempt, budget, paths, owner=None):
         """The space commitment of an attempt (a job, or the probe of the worker), released under the one rule of
         B1: when the block ends, however it ends, the launcher must attest that no child of the attempt is left
         (ordinarily a list that comes back empty). When it does not, the commitment is KEPT (`Lease.keep`): its
         record stays in `operations/`, its budget stays committed, and `release_kept` asks again; the outcome
         of the job is written as usual, whatever it is."""
-        with self.storage.reservation('worker', budget, attempt, paths) as lease:
+        with self.storage.reservation('worker', budget, attempt, paths, owner=owner) as lease:
             try:
                 yield lease
             finally:
@@ -645,6 +678,10 @@ class Worker:
                 self.lease = lease
                 self._process(row)
         except (OSError, ValueError, KeyError, TypeError, IndexError, sqlite3.OperationalError) as exc:
+            if self.outside(row, exc):
+                # the commitment of the job met an unsafe entry of the archive: the job fails as before, and the
+                # worker takes no other job until the entry is gone (MFL009 I003), so the queue does not fail with it
+                self.unsafe = exc.path
             self.failure(row, exc)
         finally:
             self.lease = None
@@ -665,6 +702,9 @@ class Worker:
                     state = ('cancelled' if current['cancel'] else
                              'interrupted' if self.stop or isinstance(exc, Interrupted) else 'failed')
                     error = str(exc) if isinstance(exc, (StorageError, MetadataError, FileSafetyError)) else 'Conversion failed: ' + type(exc).__name__
+                    if isinstance(exc, CapacityError) and exc.code:
+                        # a quota at the claim (MFL053, E2): the job fails with the code of its refusal
+                        error = exc.code + ': ' + error
                     conn.execute("UPDATE runs SET state=?,error=?,token=NULL,updated=? WHERE id=? AND token=? AND state='running'",
                                  (state, error, time.time(), row['id'], self.token))
                 return
@@ -889,6 +929,24 @@ class Worker:
             if changed != 1:
                 raise StorageError('Publication ownership lost')
 
+    def outside(self, row, exc):
+        """Whether `exc` is an unsafe entry of the archive outside the entries of the publication of `row` (its attempt
+        and its result): one that is not of this publication (MFL009 I003)."""
+        if not isinstance(exc, UnsafeEntry):
+            return False
+        mine = ('attempts/' + row['attempt_id'], 'results/' + row['attempt_id'])
+        return not any(exc.path == p or exc.path.startswith(p + '/') for p in mine)
+
+    def hold(self, row, exc):
+        """MFL009 I003 (E3): an unsafe entry holds the publication of `row` with a diagnosis, one UPDATE without a
+        reservation or another scan; the run stays `publishing` and the worker takes no job until the entry is gone
+        (`unsafe_gone`), then reconciles the same run."""
+        self.unsafe = exc.path
+        logging.warning('Publication held for %s: unsafe entry %s', row['id'], exc.path)
+        with self.storage.connect() as conn:
+            conn.execute("UPDATE runs SET error=?,updated=? WHERE id=? AND token=? AND state='publishing'",
+                         (HELD_TEXT % exc.path, time.time(), row['id'], row['token']))
+
     def defer_publication(self, row, exc):
         reason = str(exc) if isinstance(exc, CapacityError) else 'Publication I/O or synchronization temporarily unavailable'
         logging.warning('Publication pending for %s: %s; restart worker to reconcile', row['id'], reason)
@@ -897,6 +955,10 @@ class Worker:
             with self.storage.reservation('control', 65536), self.storage.connect() as conn:
                 conn.execute("UPDATE runs SET error=?,updated=? WHERE id=? AND token=? AND state='publishing'",
                              (reason, time.time(), row['id'], row['token']))
+        except UnsafeEntry as unsafe:
+            # the scan of the diagnostic reservation met an unsafe entry: the diagnosis is the one of that entry,
+            # without a reservation, and the worker reconciles again once it is gone (MFL009 I003)
+            self.hold(row, unsafe)
         except (CapacityError, OSError):
             # Without room for a durable diagnosis, release worker ownership on
             # exit so passive readers can observe that recovery is deferred.
@@ -922,11 +984,8 @@ class Worker:
             if self.stop:
                 self.expire_heartbeat()
                 return
-            failed = self.probe()
-            if failed:
-                self.heartbeat({"ready": False, "code": Code.ISOLATION_UNAVAILABLE.value, "converters": None,
-                                "message": "Isolation unavailable; no fallback (%s)" % ", ".join(failed)[:200]})
-                raise StorageError('Isolation readiness failed (%s); diagnostic retained' % ", ".join(failed)[:200])
+            if self.unsafe is None:
+                self.start_probe()
             try:
                 while not self.stop:
                     self.turn(once)
@@ -941,15 +1000,63 @@ class Worker:
             # with its message (a GPU window it cannot close, the isolation)
             self.expire_heartbeat()
 
+    def start_probe(self):
+        """The probe of the start (`probe`). A probe that fails stops the worker; one whose reservation meets an unsafe
+        entry of the archive holds it (MFL009 I003): the worker stays alive and takes no job (`unsafe_gone`)."""
+        try:
+            failed = self.probe()
+        except UnsafeEntry as exc:
+            self.unsafe = exc.path
+            return
+        if failed:
+            self.heartbeat({"ready": False, "code": Code.ISOLATION_UNAVAILABLE.value, "converters": None,
+                            "message": "Isolation unavailable; no fallback (%s)" % ", ".join(failed)[:200]})
+            raise StorageError('Isolation readiness failed (%s); diagnostic retained' % ", ".join(failed)[:200])
+
+    def unsafe_gone(self, once=False):
+        """MFL009 I003 (E3): while an unsafe entry is in the archive the worker takes no job, and its heartbeat says
+        `storage_unsafe_entry` with the path. At every turn it scans again; once the entry is gone it reconciles (the
+        publications it held) and probes again by itself. True when the turn may go on."""
+        try:
+            archive_sizes(self.storage)
+        except UnsafeEntry as exc:
+            self.unsafe = exc.path
+        except OSError as exc:
+            # a scan that cannot be made proves nothing: the entry is taken as still there until the next turn
+            logging.warning('Scan of the archive unavailable: %s', exc)
+        else:
+            self.unsafe = None
+            self.reconcile()
+            if self.unsafe is None:
+                self.start_probe()
+        if self.unsafe is None:
+            return True
+        message = UNSAFE_TEXT % self.unsafe
+        self.heartbeat({"ready": False, "code": UNSAFE_ENTRY, "path": self.unsafe, "message": message,
+                        "converters": None})
+        self.gpu.poll()
+        if once:
+            raise StorageError(message)
+        return False
+
     def turn(self, once=False):
-        """One turn of the loop: the commitments still kept first, then the readiness, the GPU session and at most
-        one job. Returns the row it processed, or None."""
+        """One turn of the loop: an unsafe entry of the archive first, then the commitments still kept, the
+        readiness, the GPU session and at most one job. Returns the row it processed, or None."""
+        if self.unsafe is not None and not self.unsafe_gone(once):
+            return None
         if not self.release_kept():
             # B1: no claim while a commitment is kept. The worker stays alive (with Docker down nobody would
             # restart it) and the GPU session, if one is open, still closes at its term
             self.heartbeat(self.pending())
             self.gpu.poll()
             return None
+        if self._swept_at is None or time.monotonic() - self._swept_at >= SWEEP_SECONDS:
+            self._swept_at = time.monotonic()
+            try:
+                self.sweep()
+            except (OSError, ValueError, sqlite3.OperationalError) as exc:
+                # a sweep that cannot be made removes nothing: the next one, in an hour, tries again
+                logging.warning('Sweep of the archive unavailable: %s', exc)
         try:
             asked = self.service.routes_refresh_asked()
             if asked > self._refresh_seen:
@@ -957,6 +1064,11 @@ class Worker:
                 self._refresh_seen, self._ready_at, self._read_asked = asked, None, True
             state = self.ready()
             self.heartbeat()
+        except UnsafeEntry as exc:
+            # the probe repeated for another launcher (`same_engine`) met an unsafe entry: held as at the start
+            self.unsafe = exc.path
+            self.unsafe_gone(once)
+            return None
         except (ValueError, OSError, ImportError) as exc:
             self.heartbeat({"ready": False, "message": "Conversion engine unavailable: " + str(exc)[:120],
                             "converters": None})
@@ -973,6 +1085,70 @@ class Worker:
         if row:
             self.process(row)
         return row
+
+    def sweep(self, now=None):
+        """The sweep of the archive (MFL053, E6, E11, D2; plan r2 App. F.3), under worker.lock. Always, even with the
+        retention off: the removals a crash interrupted go on, and the probe folders of the workers of before go.
+        With a retention: the runs that ended before `now - days` and are not pinned are removed, at most
+        `SWEEP_BATCH` a sweep, never one in the first days after the upgrade (`retention_since`, read as a number:
+        E6) nor after the retention is switched on again; a run whose attempt is still held is left for the next
+        sweep (B1). Returns the ids of the runs removed."""
+        now = time.time() if now is None else now
+        with self.storage.lock('admission.lock'):
+            self.service.resume_removals()
+            self.stale_probes()
+        days = self.settings.retention_days
+        meta = self.storage.metadata()
+        if days == 0:
+            if meta.get('retention_days') != '0':
+                self.storage.set_metadata(retention_days='0')
+            return []
+        since = float(meta['retention_since'])
+        if meta.get('retention_days') == '0':
+            # switched on again: the grace starts now
+            since = now
+            self.storage.set_metadata(retention_since='%.3f' % now)
+        if meta.get('retention_days') != str(days):
+            self.storage.set_metadata(retention_days=str(days))
+        bound = now - days * 86400
+        if since >= bound:
+            return []
+        with self.storage.connect() as conn:            # the retention of the instance: global, the runs of every user
+            candidates = [row[0] for row in conn.execute(
+                "SELECT id FROM runs WHERE removed IS NULL AND pinned = 0 AND finished < ? ORDER BY finished LIMIT ?",
+                (bound, SWEEP_BATCH))]
+        removed = []
+        for run_id in candidates:
+            try:
+                if self.service.remove_run(run_id, 'expired', skip_busy=True, system=True) is not None:
+                    removed.append(run_id)
+            except Refused:
+                continue                     # pinned in the meantime
+        return removed
+
+    def stale_probes(self):
+        """Caller holds admission.lock (D2 of MFL053): the folders `staging/worker-<hex32>[-n]` that `lstat` says are
+        folders (not links), of a token other than the one of this worker and named by no record of `operations/`,
+        go with their tree; every other entry of `staging/` stays. Returns the paths removed."""
+        named = [p for record in records(self.storage) for p in record['paths']]
+        removed = []
+        with directory(self.storage.root / 'staging') as fd:
+            names = os.listdir(fd)
+            for name in sorted(names):
+                match = PROBE_NAME.fullmatch(name)
+                if match is None or match.group(1) == self.token:
+                    continue
+                try:
+                    info = os.lstat(name, dir_fd=fd)
+                except FileNotFoundError:
+                    continue
+                path = 'staging/' + name
+                if not stat.S_ISDIR(info.st_mode) or any(
+                        p == path or p.startswith(path + '/') or path.startswith(p + '/') for p in named):
+                    continue
+                if remove_entry(self.storage.root, path):
+                    removed.append(path)
+        return removed
 
     def code(self):
         """What this process runs: its code, the build inputs its image recorded, its environment. Read once: the

@@ -6,14 +6,19 @@ the container of the suite has none):
   themselves, and compose never gets `-v`;
 - `make restart` creates the services again without building and without downloading;
 - `make down` stops everything and removes no volume;
-- `make clean-archive` deletes the archive only by its own identifier and only with the product stopped;
+- `make clean-archive` deletes the archive volume only by the identifier of its archive and only with the product
+  stopped (scripts/env-preflight.sh, `clean_archive_run`); nothing in the Makefile removes a folder;
 - compose never opens the env file of the user (`--env-file /dev/null`), and nothing starts compose.public.yaml.
 
-MFL060 (plan r2 §3.2, §5.1, §7.4-7.5; E-1, E-4, E-7): every recipe that mounts the archive or the state is bound to the
-Docker daemon of the archive (`daemon_binding`); the images are built by the capped builder of the Docker context
+MFL060 (plan r2 §3.2, §5.1, §7.4-7.5; E-1, E-4, E-7): the images are built by the capped builder of the Docker context
 (`docker_builder`, in an assignment of its own), and a BUILDER given is passed on to the scripts and to `make` again;
-the identity of the containers is `docker_identity`; `make bind-daemon` moves the archive to the daemon in use;
-`make help` works from a path with a space.
+the identity of the containers is `docker_identity`; `make help` works from a path with a space.
+
+MFL053 (tranche B, App. C, D.2, E4): every recipe that mounts the archive or the state checks the receipt of the
+Docker daemon and the two volumes (`daemon_receipt check` in BOUND and DRIVERS_READY); `make up` runs `daemon_receipt up`
+before any build and makes the missing volumes with `init`, line 1a; `make bind-daemon` takes `CONFIRM=new` or the ID of
+the receipt; `make backup`, `make restore`, `make backup-folders`, `make config-put` and `make config-get` are recipes
+of the functions of the host; `make down` and `make clean` go on with the old lines of the env file, and say so.
 """
 import json
 import os
@@ -27,8 +32,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 TEXT = (ROOT / "Makefile").read_text()
-KEPT = ("mdf-models", "mdf-cpu-server", "MDF_COMPOSE_DATA", "MDF_COMPOSE_STATE", "/data", "/state")
-# the one recursive removal of the Makefile: the archive, in `clean-archive`
+KEPT = ("mdf-models", "mdf-cpu-server", "mdf-data", "mdf-state", "MDF_COMPOSE_DATA", "MDF_COMPOSE_STATE", "/data",
+        "/state")
+# a recursive removal: none in the Makefile since the archive is a volume (MFL053)
 REMOVAL = "rm " + "-rf"
 
 
@@ -47,14 +53,16 @@ def variable(name):
 class MakefileTests(unittest.TestCase):
     def test_the_commands_of_the_product_exist_and_are_listed(self):
         for target in ("up", "down", "restart", "rebuild", "status", "logs", "prepare", "install-cli", "bench", "clean",
-                       "clean-archive", "test", "check", "test-components", "images", "help", "bind-daemon"):
+                       "clean-archive", "test", "check", "test-components", "images", "help", "bind-daemon",
+                       "backup", "restore", "backup-folders", "config-put", "config-get"):
             with self.subTest(target=target):
                 self.assertRegex(TEXT, r"(?m)^%s:.*## \S" % re.escape(target))
         phony = re.search(r"^\.PHONY:(.*)$", TEXT, re.M).group(1).split()
         for target in ("up", "down", "restart", "rebuild", "status", "logs", "prepare", "clean", "clean-archive"):
             self.assertIn(target, phony)
         phony = re.search(r"^\.PHONY:(.*?)(?<!\\)$", TEXT, re.M | re.S).group(1).replace("\\\n", " ").split()
-        self.assertIn("bind-daemon", phony)
+        for target in ("bind-daemon", "backup", "restore", "backup-folders", "config-put", "config-get"):
+            self.assertIn(target, phony)
 
     def test_the_targets_of_the_drivers_of_runpod(self):
         """MFL056 (App. E.2, SOL-R2-C1, CARBON-R3-C3, CNB-3): listed, nothing built; `runpod`, `runpod-session` and
@@ -133,6 +141,8 @@ class MakefileTests(unittest.TestCase):
         self.assertIn("$(TOOLS) --profile gpu down --remove-orphans", body)
         self.assertNotRegex(body, r"\s(-v|--volumes)\b")
         self.assertNotIn("volume rm", body)
+        for name in KEPT:                                                  # MFL053: the archive and the state too
+            self.assertNotIn(name, body)
         # the children of the engine are not services of compose: the ones of this project only, by its label
         self.assertIn('--filter "label=mdf.project=$$COMPOSE_PROJECT_NAME"', body)
 
@@ -149,10 +159,11 @@ class MakefileTests(unittest.TestCase):
         for state in ("missing", "link", "type", "owner"):
             self.assertRegex(body, r"%s\)[^;]*; exit 1 ;;" % state)
         self.assertLess(body.index("env_state"), body.index("compose_environment"))
-        # the steps, in order: host, env file, folders, the daemon of the archive (MFL060), the builder, images, access
-        # as the launcher, settings, prepare, services
-        marks = ["docker_host_check", "env_state", "compose_environment", "archive_folders", "daemon_binding up",
+        # the steps, in order: host, env file, the receipt of the daemon (MFL053), the builder, images, access as the
+        # launcher, the volumes (init, line 1a), settings, prepare, services
+        marks = ["docker_host_check", "env_state", "compose_environment", "daemon_receipt up",
                  'mdf_builder=$$(docker_builder "$(BUILDER_GIVEN)");', "--target engine", "markdown_for_llms.launcher check",
+                 "$(COMPOSE) run --rm --no-deps -T init > /dev/null", "volumes_made ||",
                  "$(GATE) 2> /dev/null) ||", "prepare ENV=", "$(COMPOSE) up -d --no-build"]
         positions = [body.index(mark) for mark in marks]
         self.assertEqual(positions, sorted(positions))
@@ -178,12 +189,17 @@ class MakefileTests(unittest.TestCase):
         self.assertNotIn(" up ", body)                                                            # and nothing is started
 
     def test_the_archive_goes_only_by_its_own_identifier_with_the_product_stopped(self):
+        """MFL053: the archive is a volume; `clean_archive_run` (tests/unit/test_daemon_receipt.py) removes it by the
+        identifier read from it, with the product stopped, and never the state; the Makefile removes no folder."""
         body = recipe("clean-archive")
-        self.assertIn('if [ "$(CONFIRM)" != "$$id" ]', body)
-        self.assertLess(body.index('"$(CONFIRM)" != "$$id"'), body.index(REMOVAL))
-        self.assertLess(body.index("the product is running"), body.index(REMOVAL))
-        self.assertEqual(re.findall(re.escape(REMOVAL) + r"[^\n;]*", TEXT), [REMOVAL + ' -- "$$MDF_COMPOSE_DATA"'])
-        self.assertNotIn("MDF_COMPOSE_STATE", body)
+        self.assertEqual(body.strip(), '@$(PRODUCT); clean_archive_run "$(CONFIRM)" "$(BUILDER_GIVEN)"')
+        self.assertNotIn(REMOVAL, TEXT)
+        self.assertNotIn("rm -r", TEXT)
+        preflight = (ROOT / "scripts" / "env-preflight.sh").read_text()
+        self.assertNotIn(REMOVAL, preflight)
+        removals = sorted(set(re.findall(r'docker volume rm "[^"]*"', preflight)))
+        self.assertEqual(removals, ['docker volume rm "${COMPOSE_PROJECT_NAME}_mdf-$mdf_which"',
+                                    'docker volume rm "${COMPOSE_PROJECT_NAME}_mdf-data"'])
 
     def test_the_cleanup_of_the_component_tests_removes_the_driver_before_it_lists_the_children(self):
         """Seen on a real daemon (MFL051 A2 fix): `docker compose run` ends at a signal and leaves its container
@@ -219,33 +235,55 @@ class MakefileTests(unittest.TestCase):
 
 
 class DaemonAndBuilderTests(unittest.TestCase):
-    """MFL060: the binding of the archive to its daemon, the builder of the context and the identity, in the recipes."""
+    """The receipt of the daemon of the archive (MFL053), the builder of the context and the identity, in the recipes."""
 
-    BOUND_TARGETS = ("prepare", "restart", "status", "bench", "gpu-prepare", "gpu-up", "clean-archive", "rebuild")
+    BOUND_TARGETS = ("prepare", "restart", "status", "bench", "gpu-prepare", "gpu-up", "rebuild")
+    # the recipes of the functions of the host: each checks the receipt itself, in its own mode (App. C.2)
+    HOST_TARGETS = {"backup": 'backup_run "$(BUILDER_GIVEN)"',
+                    "restore": 'restore_run "$(call GIVEN,BACKUP)" "$(BUILDER_GIVEN)"',
+                    "backup-folders": 'backup_folders_run "$(call GIVEN,STATE)" "$(BUILDER_GIVEN)"',
+                    "config-put": 'config_put "$(call GIVEN,FILE)" "$(BUILDER_GIVEN)"',
+                    "config-get": 'config_get "$(call GIVEN,NAME)" "$(call GIVEN,OUT)" "$(BUILDER_GIVEN)"',
+                    "clean-archive": 'clean_archive_run "$(CONFIRM)" "$(BUILDER_GIVEN)"'}
     FREE_TARGETS = ("down", "clean", "logs", "gpu-down", "server-prepare", "server-up", "server-down", "test", "check",
                     "test-components", "run-tool-tests", "images", "builder", "install-cli")
 
-    def test_every_recipe_that_mounts_the_archive_or_the_state_is_bound_to_its_daemon(self):
-        """Plan r2 §7.5: `check` after compose_environment; `up` binds a new archive; `rebuild` before any build."""
-        self.assertEqual(variable("BOUND"), "$(PRODUCT); daemon_binding check")
+    def test_every_recipe_that_mounts_the_archive_or_the_state_checks_the_receipt(self):
+        """App. C.2: `check` after compose_environment; `up` before any build; `rebuild` before any build."""
+        self.assertEqual(variable("BOUND"), "$(PRODUCT); daemon_receipt check")
         for target in self.BOUND_TARGETS:
             with self.subTest(target=target):
                 body = recipe(target)
                 self.assertTrue(body.lstrip().startswith("@$(BOUND);"), body)
                 self.assertNotIn("$(PRODUCT)", body)
+        for target, call in self.HOST_TARGETS.items():
+            with self.subTest(target=target):
+                self.assertEqual(recipe(target).strip(), "@$(PRODUCT); " + call)
         self.assertLess(recipe("rebuild").index("$(BOUND)"), recipe("rebuild").index("$(BUILD)"))
-        self.assertLess(recipe("clean-archive").index("$(BOUND)"), recipe("clean-archive").index(REMOVAL))
         up = recipe("up")
-        self.assertEqual(up.count("daemon_binding"), 1)
-        self.assertLess(up.index("archive_folders"), up.index("daemon_binding up"))
-        self.assertLess(up.index("daemon_binding up"), up.index("$(BUILD)"))
-        self.assertNotIn("mkdir", up)                                     # the folders are made by archive_folders
+        self.assertEqual(up.count("daemon_receipt"), 1)
+        self.assertLess(up.index("compose_environment"), up.index("daemon_receipt up"))
+        self.assertLess(up.index("daemon_receipt up"), up.index("$(BUILD)"))
+        self.assertNotIn("mkdir", up)
         ready = variable("DRIVERS_READY")
-        self.assertIn('compose_environment "$(ENV)"; daemon_binding check; gpu_drivers_ready', ready)
+        self.assertIn('compose_environment "$(ENV)"; daemon_receipt check; gpu_drivers_ready', ready)
         for target in self.FREE_TARGETS:
             with self.subTest(target=target):
-                self.assertNotIn("daemon_binding", recipe(target))
+                self.assertNotIn("daemon_receipt", recipe(target))
                 self.assertNotIn("$(BOUND)", recipe(target))
+        self.assertNotIn("daemon_binding", TEXT)
+        self.assertNotIn("archive_folders", TEXT)
+
+    def test_down_and_clean_go_on_with_the_old_lines_of_the_env_file(self):
+        """E4: they say it and go on; every other recipe of the product stops on them (`compose_environment`)."""
+        self.assertEqual(variable("STOPPING"), 'set -eu; . scripts/env-preflight.sh; compose_environment "$(ENV)" warn')
+        for target in ("down", "clean"):
+            self.assertTrue(recipe(target).lstrip().startswith("@$(STOPPING);"), target)
+        self.assertEqual([t for t in re.findall(r"(?m)^([a-z][a-z-]*):", TEXT) if "$(STOPPING)" in recipe(t)],
+                         ["down", "clean"])
+
+    def test_the_arguments_of_the_backups_come_from_the_command_line_alone(self):
+        self.assertEqual(variable("GIVEN"), "$(if $(filter command line,$(origin $(1))),$($(1)))")
         # `up` and `rebuild` check the binding before the builder is created or used: not a prerequisite of theirs
         for target in ("up", "rebuild", "prepare"):
             self.assertNotRegex(TEXT, r"(?m)^%s:[^#\n]*\bbuilder\b" % re.escape(target))
@@ -295,9 +333,10 @@ class DaemonAndBuilderTests(unittest.TestCase):
         self.assertLess(components.index("docker_identity"), components.index("$(BUILD)"))
 
     def test_bind_daemon(self):
-        """Plan r2 §7.4, E-7: the env file checked as the drivers do (no chmod), the folders, then the binding."""
+        """E-7, App. C.2: the env file checked as the drivers do (no chmod), then the receipt (`CONFIRM=new` on a first
+        start, the ID of the receipt to use the daemon in use from now on)."""
         body = recipe("bind-daemon")
-        steps = ('gpu_env_ready "$(ENV)"', 'compose_environment "$(ENV)"', "archive_folders", 'daemon_binding bind "$(CONFIRM)"')
+        steps = ('gpu_env_ready "$(ENV)"', 'compose_environment "$(ENV)"', 'daemon_receipt bind "$(CONFIRM)"')
         order = [body.index(step) for step in steps]
         self.assertEqual(order, sorted(order))
         self.assertNotIn("chmod", body)

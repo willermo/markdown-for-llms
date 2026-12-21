@@ -200,7 +200,7 @@ name = "cffi"
 version = "2.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pycparser", marker = "implementation_name != 'PyPy' or (extra == 'extra-17-markdown-for-llms-bench' and extra == 'extra-17-markdown-for-llms-bench-cu132') or (extra == 'extra-17-markdown-for-llms-bench-cu132' and extra == 'extra-17-markdown-for-llms-engine')" },
+    { name = "pycparser", marker = "implementation_name != 'PyPy'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/9e/ef/008a1939e372c06329a3fce4279c02f328488f3526744906eeec3da7ad5f/cffi-2.1.1.tar.gz", hash = "sha256:dd31f52ea1086513bb9df30f8fcee9b8918323ae067a3d5b78bc826a000712be", size = 530807, upload-time = "2026-08-03T21:21:18.939Z" }
 wheels = [
@@ -324,7 +324,7 @@ name = "cryptography"
 version = "50.0.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "cffi", marker = "platform_python_implementation != 'PyPy' or (extra == 'extra-17-markdown-for-llms-bench' and extra == 'extra-17-markdown-for-llms-bench-cu132') or (extra == 'extra-17-markdown-for-llms-bench-cu132' and extra == 'extra-17-markdown-for-llms-engine')" },
+    { name = "cffi", marker = "platform_python_implementation != 'PyPy'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/9d/af/182eb91b0df3fe75c4d9f26fe70684569566745f6ba7e5c9c73a862c5252/cryptography-50.0.2.tar.gz", hash = "sha256:7b46165bb56eb4704e2eaaf86f3c940d19154535d9b0ca7d6d590b04060e00d5", size = 880623, upload-time = "2026-09-30T15:30:04.884Z" }
 wheels = [
@@ -387,7 +387,7 @@ name = "cuda-bindings"
 version = "13.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "cuda-pathfinder", marker = "extra == 'extra-17-markdown-for-llms-bench-cu132'" },
+    { name = "cuda-pathfinder", marker = "(sys_platform != 'darwin' and extra == 'extra-17-markdown-for-llms-bench-cu132') or (extra == 'extra-17-markdown-for-llms-bench' and extra == 'extra-17-markdown-for-llms-bench-cu132') or (extra == 'extra-17-markdown-for-llms-bench-cu132' and extra == 'extra-17-markdown-for-llms-engine')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b9/a6/13d14600381bdbfe55dfc35564e4bf4a208f169ee9f6cbeb356564268aff/cuda_bindings-13.5.0-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:40eadfad6ae1554f8c1aa456620a85a49a275fc902f2c6dd93ee8c488b2c5e9f", size = 7354398, upload-time = "2026-11-05T12:06:03.542Z" },
@@ -563,8 +563,8 @@ wheels = [
 
 [package.optional-dependencies]
 woff = [
-    { name = "brotli", marker = "platform_python_implementation == 'CPython' or (extra == 'extra-17-markdown-for-llms-bench' and extra == 'extra-17-markdown-for-llms-bench-cu132') or (extra == 'extra-17-markdown-for-llms-bench-cu132' and extra == 'extra-17-markdown-for-llms-engine')" },
-    { name = "brotlicffi", marker = "platform_python_implementation != 'CPython' or (extra == 'extra-17-markdown-for-llms-bench' and extra == 'extra-17-markdown-for-llms-bench-cu132') or (extra == 'extra-17-markdown-for-llms-bench-cu132' and extra == 'extra-17-markdown-for-llms-engine')" },
+    { name = "brotli", marker = "platform_python_implementation == 'CPython'" },
+    { name = "brotlicffi", marker = "platform_python_implementation != 'CPython'" },
     { name = "zopfli" },
 ]
 
@@ -689,7 +689,7 @@ dependencies = [
     { name = "click" },
     { name = "filelock" },
     { name = "fsspec" },
-    { name = "hf-xet", marker = "platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64' or (extra == 'extra-17-markdown-for-llms-bench' and extra == 'extra-17-markdown-for-llms-bench-cu132') or (extra == 'extra-17-markdown-for-llms-bench-cu132' and extra == 'extra-17-markdown-for-llms-engine')" },
+    { name = "hf-xet", marker = "platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64'" },
     { name = "httpx" },
     { name = "packaging" },
     { name = "pyyaml" },
@@ -911,7 +911,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "charset-normalizer", specifier = ">=3.5.2" },
+    { name = "charset-normalizer", specifier = ">=3.5.2,<4" },
     { name = "fastapi", marker = "extra == 'app'", specifier = "==0.142.2" },
     { name = "indra-ocr", marker = "extra == 'bench'", specifier = "==1.1.2" },
     { name = "indra-ocr", marker = "extra == 'engine'", specifier = "==1.1.2" },
@@ -928,9 +928,9 @@ requires-dist = [
     { name = "pillow", marker = "extra == 'app'", specifier = "==10.4.0" },
     { name = "pypdfium2", marker = "extra == 'bench'", specifier = "==5.10.1" },
     { name = "pypdfium2", marker = "extra == 'engine'", specifier = "==5.10.1" },
-    { name = "python-dotenv", specifier = ">=1.0.0" },
-    { name = "python-multipart", marker = "extra == 'app'" },
-    { name = "requests", specifier = ">=2.31.0" },
+    { name = "python-dotenv", specifier = ">=1.0.0,<2" },
+    { name = "python-multipart", marker = "extra == 'app'", specifier = "==0.0.32" },
+    { name = "requests", specifier = ">=2.31.0,<3" },
     { name = "surya-ocr", marker = "extra == 'bench'", specifier = "==0.23.0" },
     { name = "surya-ocr", marker = "extra == 'bench-cu132'", specifier = "==0.23.0" },
     { name = "surya-ocr", marker = "extra == 'engine'", specifier = "==0.23.0" },
@@ -946,13 +946,13 @@ provides-extras = ["app", "engine", "bench", "bench-cu132"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "black", specifier = ">=23.0.0" },
-    { name = "flake8", specifier = ">=6.0.0" },
-    { name = "httpx" },
-    { name = "mypy", specifier = ">=1.5.0" },
-    { name = "pytest", specifier = ">=7.4.0" },
-    { name = "pytest-cov", specifier = ">=4.1.0" },
-    { name = "pytest-mock", specifier = ">=3.11.0" },
+    { name = "black", specifier = ">=26.10.0,<27" },
+    { name = "flake8", specifier = ">=7.4.1,<8" },
+    { name = "httpx", specifier = ">=0.28.1,<0.29" },
+    { name = "mypy", specifier = ">=2.4.0,<3" },
+    { name = "pytest", specifier = ">=9.1.1,<10" },
+    { name = "pytest-cov", specifier = ">=7.1.0,<8" },
+    { name = "pytest-mock", specifier = ">=3.11.0,<4" },
 ]
 
 [[package]]
@@ -1100,7 +1100,7 @@ version = "2.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ast-serialize" },
-    { name = "librt", marker = "platform_python_implementation != 'PyPy' or (extra == 'extra-17-markdown-for-llms-bench' and extra == 'extra-17-markdown-for-llms-bench-cu132') or (extra == 'extra-17-markdown-for-llms-bench-cu132' and extra == 'extra-17-markdown-for-llms-engine')" },
+    { name = "librt", marker = "platform_python_implementation != 'PyPy'" },
     { name = "mypy-extensions" },
     { name = "pathspec" },
     { name = "typing-extensions" },
@@ -1167,7 +1167,7 @@ name = "nvidia-cublas"
 version = "13.4.1.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cuda-nvrtc", marker = "extra == 'extra-17-markdown-for-llms-bench-cu132'" },
+    { name = "nvidia-cuda-nvrtc", marker = "(sys_platform != 'darwin' and extra == 'extra-17-markdown-for-llms-bench-cu132') or (extra == 'extra-17-markdown-for-llms-bench' and extra == 'extra-17-markdown-for-llms-bench-cu132') or (extra == 'extra-17-markdown-for-llms-bench-cu132' and extra == 'extra-17-markdown-for-llms-engine')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/d0/a0/5cd9d4b08a8320f7ca150ee0d66c97e98092922e338336cb4b62da7500c3/nvidia_cublas-13.4.1.3-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:4eb1472bf92b741e7cf24da7978dde251b58ddec2092d9f6a04f3623eb4e9a15", size = 513048232, upload-time = "2026-07-16T09:45:07.751Z" },
@@ -1221,7 +1221,7 @@ name = "nvidia-cudnn-cu13"
 version = "9.26.0.51"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cublas", marker = "extra == 'extra-17-markdown-for-llms-bench-cu132'" },
+    { name = "nvidia-cublas", marker = "(sys_platform != 'darwin' and extra == 'extra-17-markdown-for-llms-bench-cu132') or (extra == 'extra-17-markdown-for-llms-bench' and extra == 'extra-17-markdown-for-llms-bench-cu132') or (extra == 'extra-17-markdown-for-llms-bench-cu132' and extra == 'extra-17-markdown-for-llms-engine')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/c5/1c/01e1dd3dec6ffe0baaff7e722b8946d867353d05a01301f128f1730fde0b/nvidia_cudnn_cu13-9.26.0.51-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:8e5b4f5eccff721416f70ecf4353172fc4d5cdd8ca869fe6f983a4a5b0147b20", size = 595329497, upload-time = "2026-09-10T16:45:39.945Z" },
@@ -1314,7 +1314,7 @@ name = "nvidia-nvshmem-cu13"
 version = "3.7.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cuda-cccl", marker = "extra == 'extra-17-markdown-for-llms-bench-cu132'" },
+    { name = "nvidia-cuda-cccl", marker = "(sys_platform != 'darwin' and extra == 'extra-17-markdown-for-llms-bench-cu132') or (extra == 'extra-17-markdown-for-llms-bench' and extra == 'extra-17-markdown-for-llms-bench-cu132') or (extra == 'extra-17-markdown-for-llms-bench-cu132' and extra == 'extra-17-markdown-for-llms-engine')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/81/11/1767ef120299972822a43aceffbc81ac813aad2089d817e36e4e12aa4c9c/nvidia_nvshmem_cu13-3.7.2-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:0e748308b9e0a8a8d81859353f3e6c98fbe85a85f652a915a2ba60149a0bd124", size = 135174619, upload-time = "2026-07-17T19:24:15.404Z" },
@@ -2144,9 +2144,9 @@ name = "torch"
 version = "2.15.0+cu132"
 source = { registry = "https://download.pytorch.org/whl/cu132" }
 resolution-markers = [
-    "sys_platform == 'darwin'",
     "platform_machine == 'aarch64' and sys_platform == 'linux'",
     "(platform_machine != 'aarch64' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')",
+    "sys_platform == 'darwin'",
 ]
 dependencies = [
     { name = "cuda-bindings", marker = "(sys_platform == 'linux' and extra == 'extra-17-markdown-for-llms-bench-cu132') or (extra == 'extra-17-markdown-for-llms-bench' and extra == 'extra-17-markdown-for-llms-bench-cu132') or (extra == 'extra-17-markdown-for-llms-bench-cu132' and extra == 'extra-17-markdown-for-llms-engine')" },
@@ -2210,9 +2210,9 @@ name = "torchvision"
 version = "0.29.1+cu132"
 source = { registry = "https://download.pytorch.org/whl/cu132" }
 resolution-markers = [
-    "sys_platform == 'darwin'",
     "platform_machine == 'aarch64' and sys_platform == 'linux'",
     "(platform_machine != 'aarch64' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')",
+    "sys_platform == 'darwin'",
 ]
 dependencies = [
     { name = "numpy", marker = "extra == 'extra-17-markdown-for-llms-bench-cu132'" },

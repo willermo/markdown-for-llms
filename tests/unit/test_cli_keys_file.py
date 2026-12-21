@@ -120,7 +120,7 @@ class KeysFileTests(Base):
 
 
 class SettingsEnvTests(Base):
-    USER = ("# my settings\nMDF_PORT=23467\nexport MDF_MAX_PAGES=20\nMDF_COMPOSE_DATA=/srv/archive\n"
+    USER = ("# my settings\nMDF_PORT=23467\nexport MDF_MAX_PAGES=20\nMDF_COMPOSE_BACKUP_DIR=/srv/backups\n"
             "MDF_BENCH_TOOL_MEMORY_MB=2048\nDATALAB_API_KEY=%s\nRUNPOD_API_KEY=rp-synthetic\nOTHER=1\n" % SECRET)
 
     def write(self, text, *extra):
@@ -180,6 +180,17 @@ class SettingsEnvTests(Base):
                 self.assertNotIn(text.partition("=")[2].strip(), answer["error"])
                 self.assertFalse(out.exists())
 
+    def test_a_refusal_with_a_code_of_its_own_keeps_it(self):
+        """MFL059 (c): a setting refused with a closed code of its own (a GPU preset) gives that code, not
+        `invalid_setting`; the others keep `invalid_setting`."""
+        code, answer, out = self.write("MDF_GPU_PRESETS=no-such-preset\n")
+        self.assertEqual((code, answer["code"]), (1, "gpu_preset_unknown"))
+        self.assertNotIn("no-such-preset", answer["error"])                      # the name, never the value
+        self.assertFalse(out.exists())
+        code, answer, out = self.write("MDF_GPU_PRESETS=%s\n" % ("x" * 1100))
+        self.assertEqual((code, answer["code"]), (1, "gpu_preset_invalid"))
+        self.assertEqual(self.write("MDF_PORT=x\n")[1]["code"], "invalid_setting")
+
     def test_a_refused_file_leaves_the_settings_of_before(self):
         code, _, out = self.write("MDF_PORT=23467\n")
         self.assertEqual(code, 0)
@@ -200,7 +211,7 @@ class SettingsEnvTests(Base):
             container_settings(self.root / "absent", FIXED)
 
     def test_the_names_of_make_and_compose_are_not_settings_and_there_is_no_mdf_env_file(self):
-        settings = Settings.load(environ={"MDF_COMPOSE_DATA": "/srv/archive", "MDF_COMPOSE_UID": "1000", "MDF_PORT": "23467"})
+        settings = Settings.load(environ={"MDF_COMPOSE_BACKUP_DIR": "/srv/backups", "MDF_COMPOSE_UID": "1000", "MDF_PORT": "23467"})
         self.assertEqual(settings.port, 23467)
         with self.assertRaises(ConfigurationError):
             Settings.load(environ={"MDF_ENV_FILE": "/run/mdf/env"})
@@ -243,14 +254,17 @@ class ArchiveGateTests(Base):
         code, answer = self.config("MDF_MAX_PAGES=40\nMDF_THREADS=2\nMDF_PORT=23467\n")
         self.assertEqual((code, answer["code"]), (1, "invalid_setting"))
         self.assertIn("changed since the last start: MDF_MAX_PAGES, MDF_THREADS)", answer["error"])   # names, not MDF_PORT
-        for way_out in ("Put the value of before back", "MDF_COMPOSE_DATA", "mdf configure", "Nothing was started or changed"):
+        for way_out in ("Put the value of before back", "`make backup`", "mdf configure", "Nothing was started or changed"):
             self.assertIn(way_out, answer["error"])
-        # the change of the quota: its steps in their order, and where they are written (SOL-A2-B2)
+        # the change of the quota: its steps in their order, and where they are written (SOL-A2-B2); MFL053: the
+        # identity.json of a volume is no file of the host, so the refusal says the identifier itself
+        config = json.loads((self.data / "identity.json").read_text())["config"]
         steps = [answer["error"].index(step) for step in (
-            "`make down`", "`mdf configure --expected-config ID --storage-mib N`", '"config" in identity.json',
-            "the same N in the env file", "`make up`", 'docs/how-to/run-in-containers.md, "Settings that cannot change"')]
+            "`make down`", "`mdf configure --expected-config %s --storage-mib N`" % config,
+            "the identity of the settings of this archive", "the same N in the env file and `make up`",
+            'docs/how-to/run-in-containers.md, "Settings that cannot change"')]
         self.assertEqual(steps, sorted(steps))
-        self.assertNotIn("40", answer["error"])                                 # never a value
+        self.assertNotIn("40", answer["error"].replace(config, ""))             # never a value
         self.assertEqual(self.out.read_text(), before)                          # the services keep the settings of before
         self.assertEqual(os.listdir(self.out.parent), ["settings.env"])
         self.assertEqual(sorted(p.name for p in self.data.iterdir()), sorted(p.name for p in self.data.iterdir()))

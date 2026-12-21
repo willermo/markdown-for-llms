@@ -81,7 +81,7 @@ class PublicationRoundtripTests(unittest.TestCase):
         self.assertEqual(body, db['manifest'].encode())
         self.assertEqual(json.loads(body), job['manifest'])
         _, _, paths = self.s.verified_files(row['id'])
-        with zipfile.ZipFile(self.s.bundle(row['id'])) as archive:
+        with self.s.bundle(row['id']).stream as stream, zipfile.ZipFile(stream) as archive:
             self.assertIsNone(archive.testzip())
             self.assertEqual(archive.read('manifest.json'), body)
             self.assertEqual(archive.read('result/document.md'), raw)

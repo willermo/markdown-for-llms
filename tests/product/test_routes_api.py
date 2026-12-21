@@ -197,7 +197,7 @@ class GpuRoutesTests(Base):
         self.assertEqual(item["transit"], {"required": True, "what": "page_images"})
         self.assertEqual(item["spend"], "capped")
         self.assertEqual((item["state"], item["code"]), ("not_configured", "server_not_configured"))
-        self.assertEqual(item["missing"], [{"name": "the endpoint of the GPU preset", "where": "state/config/servers.json",
+        self.assertEqual(item["missing"], [{"name": "the endpoint of the GPU preset", "where": "make config-put FILE=servers.json",
                                             "kind": "servers.json"}])
         self.assertEqual(set(item["ledger"]), {"total_cents", "cap_cents", "orphans", "read_at"})
         self.assertEqual((item["ledger"]["cap_cents"], item["caps"]), ("200.00", {"ledger_cents": "200.00"}))

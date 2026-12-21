@@ -13,9 +13,14 @@ the host given by `fake_host` (MFL060, E-7): the same answers from a host (1000)
 daemon (0), where the suite runs as UID 0.
 
 MFL060 (plan r2 §3, §5.1, §7): `docker_identity` (who the containers are on the daemon in use: the user of the host
-on a normal daemon, UID 0 of the namespace on a rootless one, never the root of the host), `docker_builder` (the
-capped builder of the Docker context, created or validated, never removed) and `daemon_binding` (an archive and its
-state bound to one Docker daemon: every reading that is not certain stops).
+on a normal daemon, UID 0 of the namespace on a rootless one, never the root of the host) and `docker_builder` (the
+capped builder of the Docker context, created or validated, never removed).
+
+MFL053 (tranche B, §5, E4, F4): the folders of the archive and of the state are gone. `compose_environment` refuses a
+line of the env file that sets MDF_COMPOSE_DATA or MDF_COMPOSE_STATE, in every form `env_value` reads, and either name
+in the environment (`warn`: said, and the command goes on); the parsing of a value is fixed here on
+MDF_COMPOSE_BACKUP_DIR. The receipt of the Docker daemon (`daemon_receipt`, the backup and the restore of the host)
+is tests/unit/test_daemon_receipt.py.
 """
 import json
 import os
@@ -35,7 +40,8 @@ OTHER_ID = "66666666-7777-4888-9999-aaaaaaaaaaaa"
 NORMAL = '["name=apparmor","name=seccomp,profile=builtin","name=cgroupns"]'
 ROOTLESS = '["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]'
 # The answers of `docker info --format ...` are chosen by the format asked: the security options (`docker_identity`),
-# the ID of the daemon (`daemon_binding`), cgroup and options (`docker_host_check`). FAKE_*_FAILS: an access denied.
+# the ID of the daemon (`daemon_receipt`), cgroup and options (`docker_host_check`). FAKE_*_FAILS: an access denied.
+# A volume is a file FAKE_STATE/volume-<name> with the labels `volume inspect` answers (`archive_volumes`, MFL053).
 DOCKER = r'''#!/bin/sh
 [ -z "${FAKE_LOG:-}" ] || printf '%s\n' "$*" >> "$FAKE_LOG"
 denied() { echo "permission denied while trying to connect to the docker API at unix://$FAKE_SOCKET" >&2; exit 1; }
@@ -48,6 +54,12 @@ case "$*" in
   "logs --tail 200 "*) for last; do :; done; cat "$FAKE_STATE/$last.log" 2> /dev/null ;;
   "context inspect"*) echo "${FAKE_ENDPOINT:-unix://$FAKE_SOCKET}" ;;
   "context show") echo "${FAKE_CONTEXT:-default}" ;;
+  "volume inspect --format "*)
+    for last; do :; done
+    [ -z "${FAKE_VOLUME_FAILS:-}" ] || denied
+    if [ -f "$FAKE_STATE/volume-$last" ]; then cat "$FAKE_STATE/volume-$last"
+    else echo "Error response from daemon: get $last: no such volume" >&2; exit 1; fi ;;
+  "volume rm "*) for last; do :; done; rm "$FAKE_STATE/volume-$last" ;;
   "version --format"*) [ -n "${FAKE_API:-}" ] || exit 1; echo "$FAKE_API" ;;
   "info --format {{json .SecurityOptions}}") [ -z "${FAKE_OPTIONS_FAILS:-}" ] || denied; printf '%s\n' "${FAKE_OPTIONS-$FAKE_NORMAL}" ;;
   "info --format {{.ID}}") [ -z "${FAKE_ID_FAILS:-}" ] || denied; printf '%s\n' "${FAKE_DAEMON_ID-$FAKE_DEFAULT_ID}" ;;
@@ -96,16 +108,25 @@ class HostTestCase(unittest.TestCase):
                     "FAKE_API": "1.45", "FAKE_NORMAL": NORMAL, "FAKE_DEFAULT_ID": DAEMON_ID, "FAKE_BUILDKIT": BUILDKIT,
                     "FAKE_STATE": str(self.fake_state), **host}
 
-    def bind(self, ident=DAEMON_ID, text=None, state=None):
-        """The file of the binding of the checkout, as `make up` writes it: `state/` 0700, the file 0600."""
-        state = state or self.checkout / "state"
-        state.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path = state / "docker-daemon"
+    PROJECT = "mycheckout_1"                                            # the compose project of the checkout
+
+    def volume(self, which, labels=None):
+        """A volume of the checkout on the fake daemon, with the labels compose gives it (or others)."""
+        (self.fake_state / ("volume-%s_mdf-%s" % (self.PROJECT, which))).write_text(
+            (labels if labels is not None else "%s mdf-%s" % (self.PROJECT, which)) + "\n")
+
+    def bind(self, ident=DAEMON_ID, text=None, restoring=None, volumes=("data", "state")):
+        """The receipt of the checkout, as `make` writes it (MFL053: .docker-daemon in its root, 0600), and the two
+        volumes on the fake daemon."""
+        path = self.checkout / ".docker-daemon"
         path.write_text(text if text is not None else
-                        "# The Docker daemon of this archive and state: `make bind-daemon` moves them to another one.\n"
-                        "id=%s\ncontext=rootless\nendpoint=unix:///run/user/1000/docker.sock\nbound=2026-12-09T10:00:00Z\n"
-                        % ident)
+                        "# The Docker daemon of the archive and the state of this checkout (its named volumes): "
+                        "`make bind-daemon` changes it.\n"
+                        "id=%s\ncontext=rootless\nendpoint=unix:///run/user/1000/docker.sock\nbound=2026-12-09T10:00:00Z\n%s"
+                        % (ident, "" if restoring is None else "restoring=%s\n" % restoring))
         path.chmod(0o600)
+        for which in volumes:
+            self.volume(which)
         return path
 
     def sh(self, code, env=None, shell="sh"):
@@ -158,58 +179,58 @@ class PreflightTests(HostTestCase):
                 self.assertEqual(self.sh('env_state "%s"; env_state "%s"' % (good, self.base), shell=shell)[1], "ok\ntype")
 
     def test_one_value_of_the_file_the_last_line_that_sets_it(self):
-        path = self.env_file("# MDF_PORT=1\nMDF_PORT=23465\n  export MDF_COMPOSE_DATA = './my data'  \n"
-                             'MDF_COMPOSE_STATE="/srv/state" # where the state goes\nMDF_PORT=23467\n'
+        path = self.env_file("# MDF_PORT=1\nMDF_PORT=23465\n  export MDF_COMPOSE_BACKUP_DIR = './my backups'  \n"
+                             'MDF_COMPOSE_CLI_MEMORY="2g" # the cap of the cli\nMDF_PORT=23467\n'
                              "MDF_PORTAL=9\nA_KEY=synthetic-value\n")
-        for name, expected in (("MDF_PORT", "23467"), ("MDF_COMPOSE_DATA", "./my data"), ("MDF_COMPOSE_STATE", "/srv/state"),
-                               ("MDF_UPLOAD_MIB", ""), ("MDF_POR", "")):
+        for name, expected in (("MDF_PORT", "23467"), ("MDF_COMPOSE_BACKUP_DIR", "./my backups"),
+                               ("MDF_COMPOSE_CLI_MEMORY", "2g"), ("MDF_UPLOAD_MIB", ""), ("MDF_POR", "")):
             with self.subTest(name=name):
                 self.assertEqual(self.sh('env_value "%s" %s' % (path, name)), (0, expected, ""))
         self.assertEqual(self.sh('env_value "%s" MDF_PORT' % (self.base / "absent")), (0, "", ""))
 
     def test_a_comment_is_one_only_outside_quotes(self):
-        """SOL-A2-N1, CARB-R2: a folder named `Documents # keep` is an ordinary path, and the archive must be the
-        one written in the file. The same lines are read by the parser of the product for the settings."""
+        """SOL-A2-N1, CARB-R2: a folder named `Documents # keep` is an ordinary path, and the folder of the backups
+        must be the one written in the file. The same lines are read by the parser of the product for the settings."""
+        name = "MDF_COMPOSE_BACKUP_DIR"
         cases = (
-            ("MDF_COMPOSE_DATA='./Documents # keep'", "./Documents # keep"),            # ` #` between single quotes
-            ('MDF_COMPOSE_DATA="./State # keep"', "./State # keep"),                    # and between double quotes
-            ("MDF_COMPOSE_DATA='/srv/my #data' # the archive", "/srv/my #data"),        # a comment after a quoted value
-            ('MDF_COMPOSE_DATA="/srv/my #data"   # the archive', "/srv/my #data"),
-            ("MDF_COMPOSE_DATA='/srv/a'# no space before it", "/srv/a"),
-            ('MDF_COMPOSE_DATA="/srv/my#data" # the archive', "/srv/my#data"),
-            ("MDF_COMPOSE_DATA=/srv/archive # the archive", "/srv/archive"),            # no quotes: ` #` starts a comment
-            ("MDF_COMPOSE_DATA=/srv/arch#ive", "/srv/arch#ive"),                        # and `#` without a space does not
-            ("MDF_COMPOSE_DATA=/srv/my data   ", "/srv/my data"),
-            ("export MDF_COMPOSE_DATA='./Documents # keep' # exported", "./Documents # keep"),
-            ('  export   MDF_COMPOSE_DATA = "./State # keep"', "./State # keep"),
-            ("export MDF_COMPOSE_DATA=/srv/archive # exported", "/srv/archive"),
-            ("MDF_COMPOSE_DATA=''", ""),
-            ("MDF_COMPOSE_DATA='it''s here'", "it''s here"),                            # a quote inside: as before
-            ('MDF_COMPOSE_DATA="/srv/a b"', "/srv/a b"),
+            ("%s='./Documents # keep'" % name, "./Documents # keep"),                  # ` #` between single quotes
+            ('%s="./State # keep"' % name, "./State # keep"),                          # and between double quotes
+            ("%s='/srv/my #data' # the backups" % name, "/srv/my #data"),              # a comment after a quoted value
+            ('%s="/srv/my #data"   # the backups' % name, "/srv/my #data"),
+            ("%s='/srv/a'# no space before it" % name, "/srv/a"),
+            ('%s="/srv/my#data" # the backups' % name, "/srv/my#data"),
+            ("%s=/srv/backups # the backups" % name, "/srv/backups"),                  # no quotes: ` #` starts a comment
+            ("%s=/srv/back#ups" % name, "/srv/back#ups"),                              # and `#` without a space does not
+            ("%s=/srv/my data   " % name, "/srv/my data"),
+            ("export %s='./Documents # keep' # exported" % name, "./Documents # keep"),
+            ('  export   %s = "./State # keep"' % name, "./State # keep"),
+            ("export %s=/srv/backups # exported" % name, "/srv/backups"),
+            ("%s=''" % name, ""),
+            ("%s='it''s here'" % name, "it''s here"),                                  # a quote inside: as before
+            ('%s="/srv/a b"' % name, "/srv/a b"),
         )
         from dotenv import dotenv_values
         import io
         for line, expected in cases:
             with self.subTest(line=line):
                 path = self.env_file("A_KEY=synthetic-value\n%s\nMDF_PORT=23465 # the port\n" % line)
-                self.assertEqual(self.sh('env_value "%s" MDF_COMPOSE_DATA' % path), (0, expected, ""))
+                self.assertEqual(self.sh('env_value "%s" %s' % (path, name)), (0, expected, ""))
                 self.assertEqual(self.sh('env_value "%s" MDF_PORT' % path), (0, "23465", ""))
                 if "''s" not in line:                                   # the parser of the product reads the same value
-                    self.assertEqual(dotenv_values(stream=io.StringIO(line + "\n"), interpolate=False)["MDF_COMPOSE_DATA"],
-                                     expected)
-        # what compose gets is the folder of the file, whole
-        path = self.env_file("MDF_COMPOSE_DATA='./Documents # keep'\nMDF_COMPOSE_STATE=\"/srv/State # keep\" # state\n")
-        status, values, err = self.exported(path)
-        self.assertEqual((status, err), (0, ""))
-        self.assertEqual((values["MDF_COMPOSE_DATA"], values["MDF_COMPOSE_STATE"]),
-                         (str(self.checkout / "Documents # keep"), "/srv/State # keep"))
+                    self.assertEqual(dotenv_values(stream=io.StringIO(line + "\n"), interpolate=False)[name], expected)
+        # what compose gets is the folder of the file, whole, and made absolute from the checkout
+        for line, expected in (("%s='./Documents # keep'\n" % name, str(self.checkout / "Documents # keep")),
+                               ('%s="/srv/State # keep" # state\n' % name, "/srv/State # keep")):
+            status, values, err = self.exported(self.env_file(line))
+            self.assertEqual((status, err), (0, ""))
+            self.assertEqual(values[name], expected)
 
     def test_a_value_is_never_run_and_never_shown(self):
         made = self.base / "made"
-        path = self.env_file("MDF_COMPOSE_DATA='/srv/$(touch %s) `touch %s` ; touch %s # x'\n"
-                             "MDF_COMPOSE_STATE=\"/srv/$HOME ${PATH}\" # state\nA_SERVICE_KEY=synthetic-value\n"
+        path = self.env_file("MDF_COMPOSE_BACKUP_DIR='/srv/$(touch %s) `touch %s` ; touch %s # x'\n"
+                             "MDF_COMPOSE_CLI_MEMORY=\"/srv/$HOME ${PATH}\" # cap\nA_SERVICE_KEY=synthetic-value\n"
                              % (made, made, made))
-        status, out, err = self.sh('compose_environment "%s"; printf "%%s\\n%%s\\n" "$MDF_COMPOSE_DATA" "$MDF_COMPOSE_STATE" > "%s"'
+        status, out, err = self.sh('compose_environment "%s"; printf "%%s\\n%%s\\n" "$MDF_COMPOSE_BACKUP_DIR" "$MDF_COMPOSE_CLI_MEMORY" > "%s"'
                                    % (path, self.base / "seen"))
         self.assertEqual((status, out, err), (0, "", ""))               # nothing on the terminal: a value is never shown
         self.assertFalse(made.exists())                                 # and never run
@@ -218,7 +239,7 @@ class PreflightTests(HostTestCase):
 
     def exported(self, path, env=None):
         names = ("COMPOSE_PROJECT_NAME MDF_COMPOSE_UID MDF_COMPOSE_GID MDF_COMPOSE_DOCKER_SOCKET MDF_COMPOSE_DOCKER_GID "
-                 "MDF_COMPOSE_FAULT_USER MDF_COMPOSE_ENV_FILE MDF_COMPOSE_DATA MDF_COMPOSE_STATE MDF_PORT "
+                 "MDF_COMPOSE_FAULT_USER MDF_COMPOSE_ENV_FILE MDF_COMPOSE_BACKUP_DIR MDF_PORT "
                  "MDF_COMPOSE_BODY_MIB MDF_COMPOSE_MAX_CHILDREN").split()
         # only what is exported: the environment of compose is what `env` shows
         status, out, err = self.sh('compose_environment "%s"; env | grep -E "^(%s)="' % (path, "|".join(names)), env)
@@ -234,9 +255,8 @@ class PreflightTests(HostTestCase):
             "MDF_COMPOSE_UID": str(fake_host.FAKE_UID), "MDF_COMPOSE_GID": str(fake_host.FAKE_GID),
             "MDF_COMPOSE_DOCKER_SOCKET": str(self.socket), "MDF_COMPOSE_DOCKER_GID": str(fake_host.SOCKET_GID),
             "MDF_COMPOSE_FAULT_USER": "%d:%d" % (fake_host.FAKE_UID, fake_host.FAKE_GID),
-            "MDF_COMPOSE_ENV_FILE": str(self.checkout / ".env"), "MDF_COMPOSE_DATA": str(self.checkout / "data"),
-            "MDF_COMPOSE_STATE": str(self.checkout / "state"), "MDF_PORT": "23465", "MDF_COMPOSE_BODY_MIB": "58",
-            "MDF_COMPOSE_MAX_CHILDREN": ""})
+            "MDF_COMPOSE_ENV_FILE": str(self.checkout / ".env"), "MDF_COMPOSE_BACKUP_DIR": str(self.checkout / "backups"),
+            "MDF_PORT": "23465", "MDF_COMPOSE_BODY_MIB": "58", "MDF_COMPOSE_MAX_CHILDREN": ""})
         # a rootless daemon: UID 0 of its user namespace, which is the user of the host, and no extra group
         status, values, err = self.exported("./.env", {"FAKE_OPTIONS": ROOTLESS})
         self.assertEqual((status, err), (0, ""))
@@ -246,20 +266,76 @@ class PreflightTests(HostTestCase):
                           "MDF_COMPOSE_DOCKER_GID": "0", "MDF_COMPOSE_FAULT_USER": "65534:65534"})
 
     def test_what_compose_interpolates_from_the_file_and_from_make(self):
-        path = self.env_file("MDF_PORT=23467\nMDF_UPLOAD_MIB=200\nMDF_COMPOSE_DATA=/srv/archive\n"
-                             "MDF_COMPOSE_STATE=./var/state\nMDF_COMPOSE_MAX_CHILDREN=4\nA_SERVICE_KEY=synthetic-value\n")
+        path = self.env_file("MDF_PORT=23467\nMDF_UPLOAD_MIB=200\nMDF_COMPOSE_BACKUP_DIR=./var/backups\n"
+                             "MDF_COMPOSE_MAX_CHILDREN=4\nA_SERVICE_KEY=synthetic-value\n")
         status, values, _ = self.exported(path)
         self.assertEqual(status, 0)
-        self.assertEqual((values["MDF_PORT"], values["MDF_COMPOSE_BODY_MIB"], values["MDF_COMPOSE_DATA"],
-                          values["MDF_COMPOSE_STATE"], values["MDF_COMPOSE_MAX_CHILDREN"], values["MDF_COMPOSE_ENV_FILE"]),
-                         ("23467", "208", "/srv/archive", str(self.checkout / "var/state"), "4", str(path)))
-        status, values, _ = self.exported(path, {"MDF_COMPOSE_DATA": "/elsewhere"})      # `make up MDF_COMPOSE_DATA=...`
-        self.assertEqual(values["MDF_COMPOSE_DATA"], "/elsewhere")
+        self.assertEqual((values["MDF_PORT"], values["MDF_COMPOSE_BODY_MIB"], values["MDF_COMPOSE_BACKUP_DIR"],
+                          values["MDF_COMPOSE_MAX_CHILDREN"], values["MDF_COMPOSE_ENV_FILE"]),
+                         ("23467", "208", str(self.checkout / "var/backups"), "4", str(path)))
+        status, values, _ = self.exported(path, {"MDF_COMPOSE_BACKUP_DIR": "/elsewhere"})   # `make backup MDF_...=...`
+        self.assertEqual(values["MDF_COMPOSE_BACKUP_DIR"], "/elsewhere")
         # of the env file nothing else is exported: a key never reaches the environment of `make` or of compose
         status, out, _ = self.sh('compose_environment "%s"; env' % path)
         self.assertEqual(status, 0)
         self.assertNotIn("synthetic-value", out)
         self.assertNotIn("A_SERVICE_KEY", out)
+
+    def test_the_folders_of_before_stop_every_command_but_down_and_clean(self):
+        """MFL053 (§5, E4, F4): a line that sets MDF_COMPOSE_DATA or MDF_COMPOSE_STATE, in every form `env_value`
+        reads (spaces before it, `export`, spaces around `=`, an empty value), or either name in the environment,
+        stops with status 2 (bin/mdf: `invalid_setting`) and the way out; `warn` says so and goes on. A line that is
+        commented out is not read."""
+        for name in ("MDF_COMPOSE_DATA", "MDF_COMPOSE_STATE"):
+            for line in ("%s=./data", "  %s=/srv/archive", "export %s=./data", "  export   %s = './my data' # x",
+                         "%s=", "%s = ''"):
+                with self.subTest(name=name, line=line):
+                    path = self.env_file("MDF_PORT=23465\n%s\nA_KEY=synthetic-value\n" % (line % name))
+                    status, out, err = self.sh('compose_environment "%s"; echo passed' % path)
+                    self.assertEqual((status, out), (2, ""))
+                    for text in (name, "%s_mdf-data" % self.PROJECT, "%s_mdf-state" % self.PROJECT,
+                                 "docs/how-to/run-in-containers.md", "Move from the folders data and state",
+                                 "comment the line out"):
+                        self.assertIn(text, err)
+                    self.assertNotIn("synthetic-value", err)
+                    self.assertNotIn("my data", err)                    # a value is never shown
+                    status, out, err = self.sh('compose_environment "%s" warn; echo passed' % path)
+                    self.assertEqual((status, out), (0, "passed"))
+                    self.assertIn("warning: %s" % name, err)
+            with self.subTest(name=name, where="environment"):
+                status, out, err = self.sh('compose_environment ./.env; echo passed', {name: "/srv/archive"})
+                self.assertEqual((status, out), (2, ""))
+                self.assertIn(name, err)
+                self.assertEqual(self.sh('compose_environment ./.env warn; echo passed', {name: "/srv/archive"})[:2],
+                                 (0, "passed"))
+        for line in ("# MDF_COMPOSE_DATA=./data", "#MDF_COMPOSE_STATE=./state", "# export MDF_COMPOSE_DATA=./data",
+                     "MDF_COMPOSE_DATAX=1", "XMDF_COMPOSE_STATE=1"):
+            with self.subTest(line=line):
+                path = self.env_file("%s\n" % line)
+                self.assertEqual(self.sh('compose_environment "%s"; echo passed' % path), (0, "passed", ""))
+        # the recognition is the one of env_value: every line env_sets sees is one env_value reads, and the reverse
+        for line in ("MDF_COMPOSE_DATA=x", " export MDF_COMPOSE_DATA =x", "# MDF_COMPOSE_DATA=x", "MDF_COMPOSE_DATA_X=x"):
+            with self.subTest(line=line):
+                path = self.env_file(line + "\n")
+                sets = self.sh('env_sets "%s" MDF_COMPOSE_DATA' % path)[0] == 0
+                self.assertEqual(sets, self.sh('env_value "%s" MDF_COMPOSE_DATA' % path)[1] == "x")
+
+    # F4: the step of the maintainer on the `.env` of an older checkout, one line for every form above
+    COMMENT_OUT = r"sed -i -E 's/^([[:space:]]*(export[[:space:]]+)?MDF_COMPOSE_(DATA|STATE)[[:space:]]*=)/# \1/' "
+
+    def test_the_example_passes_and_the_step_of_the_guide_comments_every_form_out(self):
+        example = (Path(__file__).resolve().parents[2] / ".env.example").read_text(encoding="utf-8")
+        path = self.env_file(example)
+        self.assertEqual(self.sh('compose_environment "%s"; echo passed' % path), (0, "passed", ""))
+        lines = ["MDF_COMPOSE_DATA=./data", "  MDF_COMPOSE_STATE=/srv/state", "export MDF_COMPOSE_DATA=./data",
+                 "  export   MDF_COMPOSE_STATE = './my state' # x", "MDF_COMPOSE_DATA=", "MDF_COMPOSE_STATE = ''"]
+        path = self.env_file("MDF_PORT=23465\n%s\nMDF_COMPOSE_DATAX=1\n" % "\n".join(lines))
+        self.assertEqual(self.sh('compose_environment "%s"; echo passed' % path)[0], 2)
+        status, out, err = self.sh(self.COMMENT_OUT + '"%s"' % path)
+        self.assertEqual(status, 0, err)
+        text = Path(path).read_text()
+        self.assertEqual(text.splitlines(), ["MDF_PORT=23465"] + ["# " + line for line in lines] + ["MDF_COMPOSE_DATAX=1"])
+        self.assertEqual(self.sh('compose_environment "%s"; echo passed' % path), (0, "passed", ""))
 
     def test_a_port_that_is_not_a_number_stops_before_compose(self):
         """A failure of the checkout, not of Docker, has status 2 (CNB-1: `bin/mdf` answers `invalid_setting`);
@@ -942,183 +1018,6 @@ class BuilderTests(HostTestCase):
         status, out, err, lines = self.builder(env={"FAKE_CONTEXT": "rootless", "FAKE_BUILDER_FAILS": "1"})
         self.assertEqual((status, out), (1, ""))
         self.assertFalse([x for x in lines if x.startswith("buildx rm")])
-
-
-class BindingTests(HostTestCase):
-    """MFL060 (plan r2 §7.2-7.4): `daemon_binding up|check|bind`. An archive and its state are bound to one Docker
-    daemon by `state/docker-daemon`; every reading that is not certain stops, with the reason."""
-
-    def setUp(self):
-        super().setUp()
-        self.log = self.base / "docker.log"
-        self.log.write_text("")
-        self.env.update(FAKE_LOG=str(self.log), FAKE_CONTEXT="rootless")
-        self.state = self.checkout / "state"
-        self.data = self.checkout / "data"
-        self.file = self.state / "docker-daemon"
-
-    def binding(self, mode, env=None, confirm=None):
-        return self.sh('compose_environment ./.env; daemon_binding %s%s; echo passed'
-                       % (mode, "" if confirm is None else ' "%s"' % confirm), env)
-
-    def fields(self):
-        return dict(line.split("=", 1) for line in self.file.read_text().splitlines() if not line.startswith("#"))
-
-    def test_the_same_daemon_passes_in_silence(self):
-        self.bind()
-        before = self.file.read_text()
-        for mode in ("check", "up"):
-            with self.subTest(mode=mode):
-                self.assertEqual(self.binding(mode), (0, "passed", ""))
-        self.assertEqual(self.file.read_text(), before)
-        long_id = "a:" + "b-" * 63                                       # 128 characters: the longest ID
-        self.bind(long_id)
-        self.assertEqual(self.binding("check", {"FAKE_DAEMON_ID": long_id}), (0, "passed", ""))
-
-    def test_another_daemon_is_refused_with_both_and_the_ways_out(self):
-        self.bind(OTHER_ID)
-        for mode in ("check", "up"):
-            with self.subTest(mode=mode):
-                status, out, err = self.binding(mode, {"FAKE_CONTEXT": "default"})
-                self.assertEqual((status, out), (1, ""))
-                for text in (OTHER_ID, "rootless", "unix:///run/user/1000/docker.sock", DAEMON_ID, "default",
-                             "unix://%s" % self.socket, "DOCKER_CONTEXT=rootless make",
-                             "DOCKER_CONTEXT=rootless make down", "make bind-daemon CONFIRM=%s" % OTHER_ID):
-                    self.assertIn(text, err)
-
-    def test_an_id_of_the_daemon_that_is_not_certain_stops(self):
-        self.bind()
-        for env in ({"FAKE_ID_FAILS": "1"}, {"FAKE_DAEMON_ID": ""}, {"FAKE_DAEMON_ID": "-%s" % DAEMON_ID},
-                    {"FAKE_DAEMON_ID": "a b"}, {"FAKE_DAEMON_ID": "x" * 129}, {"FAKE_DAEMON_ID": "<no value>"},
-                    {"FAKE_DAEMON_ID": "%s\n%s" % (DAEMON_ID, DAEMON_ID)}, {"FAKE_DAEMON_ID": DAEMON_ID + "/"}):
-            for mode in ("check", "up", "bind"):
-                with self.subTest(env=env, mode=mode):
-                    status, out, err = self.binding(mode, env)
-                    self.assertEqual((status, out), (1, ""))
-                    self.assertIn("ID of the Docker daemon", err)
-        self.assertEqual(self.fields()["id"], DAEMON_ID)
-
-    def test_a_file_that_is_not_certain_stops(self):
-        valid = "# a comment\nid=%s\ncontext=rootless\n" % DAEMON_ID
-        malformed = ("", "context=rootless\n", "id=\n", " id=%s\n" % DAEMON_ID, "id=%s\nid=%s\n" % (DAEMON_ID, DAEMON_ID),
-                     "id=%s\nid=%s\n" % (DAEMON_ID, OTHER_ID), "id=%s x\n" % DAEMON_ID, "id=-%s\n" % DAEMON_ID,
-                     "ID=%s\n" % DAEMON_ID)
-        for text in malformed:
-            with self.subTest(text=text):
-                self.bind(text=text)
-                for mode in ("check", "up", "bind"):
-                    status, out, err = self.binding(mode)
-                    self.assertEqual((status, out), (1, ""), mode)
-                    self.assertIn("one valid line id=", err)
-                self.assertEqual(self.file.read_text(), text)            # never written again
-        self.file.unlink()
-        elsewhere = self.env_file(valid, name="elsewhere")
-        self.file.symlink_to(elsewhere)
-        self.assertIn("is a link", self.binding("check")[2])
-        self.file.unlink()
-        self.file.mkdir()
-        self.assertIn("not a regular file", self.binding("check")[2])
-        self.file.rmdir()
-        os.mkfifo(self.file)
-        self.assertIn("not a regular file", self.binding("bind")[2])
-        self.file.unlink()
-        # a file of another user (fake_host): the state of another checkout, given as `make` gives it
-        foreign = self.base / "FAKE_FOREIGN-state"
-        self.bind(state=foreign)
-        status, out, err = self.binding("check", {"MDF_COMPOSE_STATE": str(foreign)})
-        self.assertEqual((status, out), (1, ""))
-        self.assertIn("belongs to another user", err)
-        # a file that cannot be read
-        path = self.bind()
-        path.chmod(0)
-        if os.access(path, os.R_OK):
-            self.skipTest("the suite reads a file of mode 0 (UID 0 with its capabilities)")
-        status, out, err = self.binding("check")
-        self.assertEqual((status, out), (1, ""))
-        self.assertIn("cannot be read", err)
-
-    def test_a_state_that_is_not_a_folder_of_the_user_stops(self):
-        real = self.base / "real-state"
-        self.bind(state=real)
-        self.state.symlink_to(real)
-        for mode in ("check", "up", "bind"):
-            with self.subTest(mode=mode, state="link"):
-                status, out, err = self.binding(mode)
-                self.assertEqual((status, out), (1, ""))
-                self.assertIn("not a folder of your user", err)
-        self.state.unlink()
-        self.state.write_text("")
-        status, out, err = self.binding("up")
-        self.assertEqual((status, out), (1, ""))
-        self.assertIn("not a folder of your user", err)
-
-    def test_without_a_binding(self):
-        self.state.mkdir(mode=0o700)
-        status, out, err = self.binding("check")
-        self.assertEqual((status, out), (1, ""))
-        self.assertIn("make bind-daemon", err)
-        # `up` with an archive made before: never bound in silence
-        self.data.mkdir()
-        (self.data / "identity.json").write_text("{}\n")
-        status, out, err = self.binding("up")
-        self.assertEqual((status, out), (1, ""))
-        self.assertIn("make bind-daemon", err)
-        self.assertFalse(self.file.exists())
-        # `up` with a new archive: bound, and said in one line
-        (self.data / "identity.json").unlink()
-        status, out, err = self.binding("up")
-        self.assertEqual((status, err), (0, ""))
-        said, passed = out.splitlines()
-        self.assertEqual(passed, "passed")
-        self.assertIn(DAEMON_ID, said)
-        fields = self.fields()
-        self.assertEqual({k: fields[k] for k in ("id", "context", "endpoint")},
-                         {"id": DAEMON_ID, "context": "rootless", "endpoint": "unix://%s" % self.socket})
-        self.assertRegex(fields["bound"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
-        self.assertTrue(self.file.read_text().startswith("# "))
-        self.assertEqual(oct(self.file.stat().st_mode & 0o777), "0o600")
-        self.assertEqual(os.listdir(self.state), ["docker-daemon"])      # no temporary file left
-        self.assertEqual(self.binding("check"), (0, "passed", ""))
-
-    def test_bind_daemon(self):
-        self.state.mkdir(mode=0o700)
-        self.data.mkdir()
-        (self.data / "identity.json").write_text("{}\n")                 # an archive made before: what it is for
-        status, out, err = self.binding("bind")
-        self.assertEqual(status, 0, err)
-        self.assertEqual(self.fields()["id"], DAEMON_ID)
-        calls = self.log.read_text().splitlines()
-        for label in ("com.docker.compose.project", "mdf.project"):
-            self.assertIn("ps -a -q --filter label=%s=mycheckout_1 --filter status=running --filter status=restarting "
-                          "--filter status=paused" % label, calls)
-        before = self.file.read_text()
-        status, out, err = self.binding("bind")                          # the same daemon: said, nothing written
-        self.assertEqual(status, 0, err)
-        self.assertIn("already", out)
-        self.assertEqual(self.file.read_text(), before)
-        # another daemon: only with CONFIRM=<the bound ID>
-        self.bind(OTHER_ID)
-        before = self.file.read_text()
-        for confirm in (None, "", DAEMON_ID, OTHER_ID[:-1]):
-            with self.subTest(confirm=confirm):
-                status, out, err = self.binding("bind", confirm=confirm)
-                self.assertEqual((status, out), (1, ""))
-                self.assertIn("make bind-daemon CONFIRM=%s" % OTHER_ID, err)
-                self.assertIn("make down", err)
-                self.assertEqual(self.file.read_text(), before)
-        # a container of the project running, restarting or paused on this daemon: nothing is written
-        for env in ({"FAKE_UP_LABEL": "com.docker.compose.project"}, {"FAKE_UP_LABEL": "mdf.project"},
-                    {"FAKE_PS_FAILS": "1"}):
-            with self.subTest(env=env):
-                status, out, err = self.binding("bind", env, confirm=OTHER_ID)
-                self.assertEqual((status, out), (1, ""))
-                self.assertIn("make down", err)
-                self.assertEqual(self.file.read_text(), before)
-        status, out, err = self.binding("bind", confirm=OTHER_ID)
-        self.assertEqual(status, 0, err)
-        self.assertEqual(self.fields()["id"], DAEMON_ID)
-        self.assertEqual(os.listdir(self.state), ["docker-daemon"])
-        self.assertEqual(oct(self.file.stat().st_mode & 0o777), "0o600")
 
 
 # E-2: the toolchain image on a store that gives in the iidfile the digest of the manifest, not the ID of the image

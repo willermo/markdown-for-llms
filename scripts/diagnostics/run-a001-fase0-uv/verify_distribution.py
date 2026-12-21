@@ -48,7 +48,11 @@ WHEEL_FILES = MODULE_FILES | {DIST+'/'+n for n in ('METADATA','WHEEL','RECORD',
                                                  'entry_points.txt','top_level.txt','licenses/LICENSE')}
 MAX_FILE = 16 * 1024 * 1024
 MAX_TOTAL = 64 * 1024 * 1024
-APP_REQUIREMENTS = {'fastapi==0.142.2', 'uvicorn==0.54.0', 'python-multipart',
+# The base runtime requirements, each with its range (MFL053: no range crosses a major version). The writer of
+# METADATA chooses the order of the specifiers of one requirement; the set of them is the requirement.
+BASE_REQUIREMENTS = {'requests': {'>=2.31.0', '<3'}, 'charset-normalizer': {'>=3.5.2', '<4'},
+                     'python-dotenv': {'>=1.0.0', '<2'}}
+APP_REQUIREMENTS = {'fastapi==0.142.2', 'uvicorn==0.54.0', 'python-multipart==0.0.32',
                     'markdown-it-py==4.0.0', 'mdit-py-plugins==0.5.0', 'pillow==10.4.0'}
 # The conversion engine on the CPU (MFL032): Marker 2.2.0 with the versions its adapter is bound to.
 ENGINE_REQUIREMENTS = {'marker-pdf[full]==2.2.0', 'surya-ocr==0.23.0', 'indra-ocr==1.1.2', 'pypdfium2==5.10.1',
@@ -141,8 +145,13 @@ def check_metadata(data, entrypoints):
     if parser.sections() != ['console_scripts'] or dict(parser['console_scripts']) != ENTRYPOINTS:
         raise ValueError('Distribution entrypoints differ')
     requirements = metadata.get_all('Requires-Dist', [])
-    base = {r.split(';')[0].strip() for r in requirements if ';' not in r}
-    if base != {'requests>=2.31.0','charset-normalizer>=3.5.2','python-dotenv>=1.0.0'}:
+    base = {}
+    for requirement in (r for r in requirements if ';' not in r):
+        match = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9._-]*)([^\s()\[\]]*)', requirement.strip())
+        if not match or match[1] in base:
+            raise ValueError('Base runtime dependencies differ')
+        base[match[1]] = set(match[2].split(',')) if match[2] else set()
+    if base != BASE_REQUIREMENTS:
         raise ValueError('Base runtime dependencies differ')
     extras = metadata.get_all('Provides-Extra', [])
     if len(extras) != len(EXTRA_REQUIREMENTS) or set(extras) != set(EXTRA_REQUIREMENTS):

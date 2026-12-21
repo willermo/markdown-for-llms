@@ -11,13 +11,13 @@ requires-python = ">=3.12,<3.13"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
-    "requests>=2.31.0",
-    "charset-normalizer>=3.5.2",
-    "python-dotenv>=1.0.0",
+    "requests>=2.31.0,<3",
+    "charset-normalizer>=3.5.2,<4",
+    "python-dotenv>=1.0.0,<2",
 ]
 
 [project.optional-dependencies]
-app = ["fastapi==0.142.2", "uvicorn==0.54.0", "python-multipart", "markdown-it-py==4.0.0", "mdit-py-plugins==0.5.0", "pillow==10.4.0"]
+app = ["fastapi==0.142.2", "uvicorn==0.54.0", "python-multipart==0.0.32", "markdown-it-py==4.0.0", "mdit-py-plugins==0.5.0", "pillow==10.4.0"]
 engine = ["marker-pdf[full]==2.2.0", "surya-ocr==0.23.0", "indra-ocr==1.1.2", "pypdfium2==5.10.1", "torch==2.15.0", "torchvision==0.29.1", "markdown-it-py==4.0.0"]
 bench = ["marker-pdf[full]==2.2.0", "surya-ocr==0.23.0", "indra-ocr==1.1.2", "pypdfium2==5.10.1", "torch==2.15.0", "torchvision==0.29.1", "markdown-it-py==4.0.0", "mdit-py-plugins==0.5.0"]
 bench-cu132 = ["marker-pdf[full]==2.2.0", "surya-ocr==0.23.0", "torch==2.15.0", "torchvision==0.29.1", "markdown-it-py==4.0.0", "mdit-py-plugins==0.5.0"]
@@ -27,8 +27,8 @@ mdf = "markdown_for_llms.cli:main"
 
 [dependency-groups]
 dev = [
-    "pytest>=7.4.0", "pytest-cov>=4.1.0", "pytest-mock>=3.11.0",
-    "black>=23.0.0", "flake8>=6.0.0", "mypy>=1.5.0", "httpx",
+    "pytest>=9.1.1,<10", "pytest-cov>=7.1.0,<8", "pytest-mock>=3.11.0,<4",
+    "black>=26.10.0,<27", "flake8>=7.4.1,<8", "mypy>=2.4.0,<3", "httpx>=0.28.1,<0.29",
 ]
 
 [tool.setuptools]

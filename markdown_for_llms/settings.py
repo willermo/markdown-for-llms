@@ -22,12 +22,18 @@ class ConfigurationError(ValueError):
 TIME_LIMITS = frozenset({"timeout_seconds", "stall_seconds"})
 # Identity schema 3 (MFL032 tranche C): the port (MFL021), the model root (the weights are
 # identified by hash in every engine.json, D10) and the Datalab settings are operational too.
-# Schemas 1 and 2 are frozen in legacy_identity.py.
+# The archives of the schemas 1 and 2 are refused since MFL053 (MFL018 (c)).
 # MFL023: the settings of the rented GPUs are operational too (the presets enabled, the endpoints, the
 # spend ledger of the instance and its caps), so an archive of schema 3 still opens.
 GPU = frozenset({"gpu_presets", "servers", "gpu_ledger_dir", "gpu_cap_usd_modal", "gpu_cap_usd_runpod",
                  "gpu_session_cap_usd"})
-OPERATIONAL = TIME_LIMITS | {"port", "model_root", "datalab_cap_usd"} | GPU
+# MFL053: the retention of the conversions and the quota of a user change no stored data: they are operational too,
+# so changing them never stops an archive (`make restart` is enough).
+RETENTION = frozenset({"retention_days", "user_storage_mib"})
+OPERATIONAL = TIME_LIMITS | {"port", "model_root", "datalab_cap_usd"} | GPU | RETENTION
+# The integer settings that take 0: no total deadline, no expiry, the quota of the archive for every user.
+ZERO = frozenset({"timeout_seconds", "retention_days", "user_storage_mib"})
+RETENTION_DAYS_MAX = 36500
 # Paths of the machine: never in `public()`, which goes into manifest.json, the answers and the ZIPs.
 PATHS = frozenset({"data_root", "model_root", "servers", "gpu_ledger_dir"})
 AMOUNTS = ("datalab_cap_usd", "gpu_cap_usd_modal", "gpu_cap_usd_runpod", "gpu_session_cap_usd")
@@ -106,13 +112,21 @@ class Settings:
     gpu_cap_usd_modal: str = "0"
     gpu_cap_usd_runpod: str = "0"
     gpu_session_cap_usd: str = "0"
+    # MFL053: a terminal conversion that is not pinned expires this many days after it ended (0: never); the
+    # quota of one user of the archive in MiB (0: MDF_STORAGE_MIB), with an exception per user (`mdf quota`)
+    retention_days: int = 30
+    user_storage_mib: int = 0
 
     def __post_init__(self):
         for field in fields(self):
             value = getattr(self, field.name)
-            low = 0 if field.name == "timeout_seconds" else 1
+            low = 0 if field.name in ZERO else 1
             if field.type is int and (type(value) is not int or not low <= value <= 2**31 - 1):
                 raise ConfigurationError("Invalid positive integer: " + field.name)
+        if self.retention_days > RETENTION_DAYS_MAX:
+            raise ConfigurationError("Retention over %d days: retention_days" % RETENTION_DAYS_MAX)
+        if self.user_storage_mib > self.storage_mib:
+            raise ConfigurationError("Quota of a user over the quota of the archive: user_storage_mib")
         if self.stall_seconds < 60:
             raise ConfigurationError("Stall limit below 60 seconds: stall_seconds")
         if self.host != "127.0.0.1" or self.port > 65535:
@@ -153,8 +167,9 @@ class Settings:
             raise ConfigurationError("The GPU spend ledger must be outside the data and model directories")
         if Path(self.servers).is_relative_to(self.data_root):
             raise ConfigurationError("The servers file must be outside the data directory")
-        if self.storage_mib <= self.upload_mib + 2 * self.output_mib + self.log_mib:
-            raise ConfigurationError("Storage quota too small for one attempt")
+        # one upload of the largest size with the room of its conversion (MFL053, CNB-1.3 of the plan r2)
+        if self.storage_mib < self.upload_mib + 2 * self.output_mib + self.log_mib + 2:
+            raise ConfigurationError("Storage quota too small for one upload and one attempt")
 
     @classmethod
     def load(cls, env_file=None, overrides=None, environ=None):
@@ -230,9 +245,8 @@ def container_settings(env_file, fixed):
     the env file of the user only the lines that set an `MDF_` name stay (`settings_lines`: no key), without the
     `MDF_COMPOSE_` ones, which `make` and compose read; then the lines of `fixed`, {name: value}: the paths of the
     containers, which compose decides. A name of `fixed` written in the env file is refused: in the containers
-    those paths are not a choice (the archive and the state are moved with `MDF_COMPOSE_DATA` and
-    `MDF_COMPOSE_STATE`). The result is validated as the services will read it. Messages name settings, never
-    values."""
+    those paths are not a choice (the archive and the state are the named volumes of the compose project, MFL053).
+    The result is validated as the services will read it. Messages name settings, never values."""
     known = {"MDF_" + f.name.upper() for f in fields(Settings)}
     if set(fixed) - known:
         raise ConfigurationError("Unknown MDF setting")

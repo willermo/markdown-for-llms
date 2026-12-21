@@ -1,19 +1,22 @@
 """Shared application operations for CLI and HTTP."""
+from collections import namedtuple
 from contextlib import contextmanager
 from pathlib import Path
+import base64
 import hashlib
 import fcntl
 import json
 import math
 import os
 import re
+import shutil
 import sqlite3
+import stat
 import time
 import uuid
 import zipfile
 
-from . import legacy_identity
-from .files import digest, identify, open_file, read_json, relative, rename, sync_directory, corruption, make_directory, write_json, IntegrityError, MetadataError, decode_json, FileSafetyError, json_bytes
+from .files import digest, directory, identify, open_file, read_json, relative, rename, sync_directory, corruption, make_directory, write_json, IntegrityError, MetadataError, decode_json, FileSafetyError, json_bytes
 from .engine import routes
 from .engine.codes import Code, EngineError
 from .engine.formats import EXTENSIONS, detect, extension_of
@@ -65,6 +68,16 @@ REFUSALS = {
     "gpu_preset_not_enabled": "The GPU preset is not enabled on this instance",
     "session_orphaned": ("A GPU window of this provider is orphan or not certified: the ledger counts the provider at its "
                          "cap until the window is reconciled with the invoice"),
+    # the archive of a user (MFL053): pinned and removed conversions, its quota, its history
+    "run_removed": "The conversion was removed (expired or deleted): its source and its result are no longer kept",
+    "run_pinned": "The conversion is pinned: unpin it first (mdf unpin); a deletion cannot be undone",
+    "run_not_terminal": "Only a conversion that has ended can be deleted",
+    "run_busy": ("The worker still holds the attempt of this conversion (the end of its containers is not attested "
+                 "yet): retry later"),
+    "user_unknown": "The archive has no user of that name",
+    "quota_invalid": "Invalid quota: a whole number of MiB from 1 to MDF_STORAGE_MIB, or null for the default",
+    "history_invalid": ("Invalid history request: limit from 1 to 200, a known state, route or archive, since and "
+                        "until in Unix seconds with since before until, and a cursor of the same filters"),
 }
 GPU_FINAL = ("closed", "uncertain", "orphan", "stopped")
 # The texts of a session that cannot be certified (MFL023 B5, plan r3 §4.8): the Web UI fills them.
@@ -112,16 +125,91 @@ def source_format(source_path):
 
 
 def stored_options(raw):
-    """The options of a stored run in the shape of schema 3. A run of schema 2 has the options of
-    Marker 1: `force_ocr` becomes `ocr: force`, `strip_existing_ocr` has no equivalent (D3 of
-    MFL032: the engine sets an existing OCR layer aside by itself)."""
+    """The options of a stored run, a JSON object. The options of Marker 1 of a run of schema 2 are no longer mapped
+    to those of schema 3 (MFL018 (c), MFL053): such a run, in an archive that went up from schema 2, shows them as
+    they are stored and its retry is refused (`invalid_setting`); its bundle stays downloadable."""
     value = json.loads(raw) if isinstance(raw, str) else raw
-    if legacy_identity.v2_options(value):
-        return {"route": None, "ocr": "force" if value["force_ocr"] else "auto", "lang": None,
-                "datalab_mode": None, "transit_confirmed": False}
     if not isinstance(value, dict):
         raise IntegrityError("Malformed stored options")
     return value
+
+
+STATES = ("queued", "running", "publishing", "completed", "failed", "interrupted", "cancelled")
+ARCHIVE = ("kept", "expired", "deleted")
+HISTORY_LIMIT = 50, 200                 # the default page and the largest one (E10)
+OpenBundle = namedtuple("OpenBundle", "stream size name")
+
+
+def conversion_room(settings):
+    """The space of one conversion (its commitment in the worker): checked, never committed, at the admission of a
+    job (MFL053, E2), so the jobs in the queue hold no budget."""
+    return (2 * settings.output_mib + settings.log_mib + 1) * 1048576
+
+
+def open_stream(root, name):
+    """An exclusive regular file of the archive opened for reading and handed over to the caller, with the checks
+    of `files.open_file` (no link, one name): (stream, size). The descriptor stays valid after the file is removed
+    (E1 of MFL053); the caller closes it."""
+    relative(name)
+    parts = name.split("/")
+    with directory(Path(root).joinpath(*parts[:-1])) as parent:
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise FileSafetyError("File is not an exclusive regular file")
+        return os.fdopen(fd, "rb"), info.st_size
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def remove_entry(root, name):
+    """Remove one entry of the archive, a folder with its tree or a file, without following a link (the parents are
+    opened with `O_NOFOLLOW`, the tree removed through descriptors); a missing entry is not an error. True when
+    something was there."""
+    relative(name)
+    parts = name.split("/")
+    try:
+        with directory(Path(root).joinpath(*parts[:-1])) as parent:
+            try:
+                info = os.lstat(parts[-1], dir_fd=parent)
+            except FileNotFoundError:
+                return False
+            if stat.S_ISDIR(info.st_mode):
+                def gone(function, path, exc):
+                    if not isinstance(exc, FileNotFoundError):
+                        raise exc
+                shutil.rmtree(parts[-1], dir_fd=parent, onexc=gone)
+            else:
+                try:
+                    os.unlink(parts[-1], dir_fd=parent)
+                except FileNotFoundError:
+                    return False
+            os.fsync(parent)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def expires_at(row, days, since):
+    """When a run expires: `max(finished, retention_since) + days`; None for a run that is pinned, removed or not
+    ended, or when the retention is off (E6: `since` is read as a number in Python)."""
+    if not days or row["pinned"] or row["removed"] is not None or row["finished"] is None:
+        return None
+    return max(row["finished"], since) + days * 86400
+
+
+def scoped_key(owner, key):
+    """The idempotency key of a client as the archive stores it, scoped by its owner (E12 of MFL053): `owner:key`.
+    The client never sees the prefix; a `:` in its key is a character like the others."""
+    return None if key is None else owner + ':' + key
+
+
+def effective_route(fmt, opts):
+    """The converter a run of `fmt` with the normalized options `opts` asks for (MFL053): the route asked, else the
+    default of the matrix; stored with the run, so the history filters by it."""
+    return routes.resolve(fmt, opts.get("route"))[0]
 
 
 def job_options(fmt, options=None, settings=None):
@@ -342,6 +430,25 @@ class Service:
     def __init__(self, settings):
         self.settings = settings
         self.storage = Storage(settings)
+        # the user of every request (MFL053): no authentication, every request is of `local`
+        self.owner = OWNER
+
+    def row(self, run_id):
+        """The row of a run of the user that is still kept: a run of another user is not found, a removed one is
+        refused with `run_removed` (E1)."""
+        row = self.storage.get(run_id, self.owner)
+        if row["removed"] is not None:
+            raise Refused("run_removed")
+        return row
+
+    def retention_since(self, meta=None):
+        """The start of the retention as a number (E6); a retention switched on again counts from now until the
+        worker writes the new start."""
+        meta = self.storage.metadata() if meta is None else meta
+        try:
+            return time.time() if meta.get("retention_days") == "0" else float(meta["retention_since"])
+        except (KeyError, TypeError, ValueError):
+            return time.time()
 
     def previous(self, key):
         if key is None:
@@ -349,7 +456,7 @@ class Service:
         if not isinstance(key, str) or len(key) > 128 or not key:
             raise StorageError("Invalid idempotency key")
         with self.storage.connect() as conn:
-            row = conn.execute("SELECT r.id,r.options,d.source_path,d.source_sha256,d.source_bytes FROM runs r JOIN documents d ON d.id=r.document_id WHERE idempotency_key=?", (key,)).fetchone()
+            row = conn.execute("SELECT r.id,r.options,d.source_path,d.source_sha256,d.source_bytes FROM runs r JOIN documents d ON d.id=r.document_id WHERE r.idempotency_key=? AND r.owner=?", (scoped_key(self.owner, key), self.owner)).fetchone()
         return dict(row) if row else None
 
     @contextmanager
@@ -376,8 +483,9 @@ class Service:
         token = receiver.token
         stage = 'staging/upload-' + token
         dest = 'sources/' + token + '.' + ext
+        # the commitment of the largest upload of the user, with the room of its conversion checked (MFL053, E2)
         with self.storage.reservation('upload', self.settings.upload_mib * 1048576 + 65536,
-                                      token, (stage, dest)):
+                                      token, (stage, dest), owner=self.owner, room=conversion_room(self.settings)):
             make_directory(self.storage.root, stage)
             with open_file(self.storage.root, stage + '/body', 'xb') as stream:
                 receiver.stream = stream
@@ -390,14 +498,26 @@ class Service:
             return receiver.finish()
 
     def read_failure(self, run_id, exc):
+        # a run removed while it was read: its files went after the removal was committed (E1 of MFL053)
+        try:
+            removed = self.storage.get(run_id, self.owner)["removed"] is not None
+        except StorageError:
+            removed = False
+        if removed:
+            raise Refused("run_removed") from exc
         if corruption(exc):
             self.invalidate(run_id, 'Source, manifest or artifact missing/altered/unsafe')
             raise StorageError('Bundle invalid: source, manifest or artifact missing/altered/unsafe') from exc
         raise ReadUnavailable('Read temporarily unavailable; retry without converting again') from exc
 
-    def get(self, run_id):
-        row = self.storage.get(run_id)
-        result = {k: row[k] for k in ("id", "document_id", "attempt_id", "retry_of", "name", "state", "bundle", "quality", "created", "updated", "error")}
+    def get(self, run_id, meta=None):
+        row = self.storage.get(run_id, self.owner)
+        result = {k: row[k] for k in ("id", "document_id", "attempt_id", "retry_of", "name", "state", "bundle", "quality", "created", "updated", "error", "route")}
+        # MFL053: pinned, kept or removed, and when the retention removes it
+        result["pinned"] = bool(row["pinned"])
+        result["archive"] = row["removed"] or "kept"
+        result["removed_at"] = row["removed_at"]
+        result["expires_at"] = expires_at(row, self.settings.retention_days, self.retention_since(meta))
         result["options"] = stored_options(row["options"])
         result["format"] = source_format(row["source_path"])
         result["gpu"] = gpu_facts(row.get("gpu"))              # MFL023 B6: the closed facts of a run on its GPU session
@@ -408,15 +528,17 @@ class Service:
             result['bundle'] = 'invalid'
             result['error'] = ((row['error'] + '; ') if row['error'] else '') + 'Malformed stored manifest; source and result preserved'
         result["download_available"] = row["state"] == "completed" and row["bundle"] in {"ready", "unchecked"}
-        result['download_available'] &= result['bundle'] in {'ready', 'unchecked'}
+        result['download_available'] &= result['bundle'] in {'ready', 'unchecked'} and row['removed'] is None
         if row['state'] == 'publishing':
             # A status read is not an admission. Inspect only the worker lock;
             # never scan the archive or wait on admission.lock during polling.
+            # Shared (MFL009 I002): readings never exclude each other, and a worker
+            # that starts meanwhile waits for them (`Worker.exclusive`).
             deferred = bool(row['error'])
             if not deferred:
                 try:
                     with open_file(self.storage.root, 'worker.lock') as stream:
-                        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
                         deferred = True
                 except FileNotFoundError:
                     deferred = True
@@ -433,16 +555,20 @@ class Service:
                    'unchecked': 'bundle available; references not completely checked',
                    'incomplete': 'missing asset or known error; bundle incomplete', 'invalid': 'bundle invalid'}
         result['message'] = states[row['state']] + ' — ' + bundles[result['bundle']] + ' — quality not verified'
-        if row['state'] == 'interrupted':
+        if row['removed'] is not None:
+            result['message'] += ' — %s: source and result removed' % row['removed']
+        elif row['state'] == 'interrupted':
             result['message'] += ' — source kept; retry available'
         result['progress'] = progress_view(row['state'], row.get('progress'), self.settings.stall_seconds)
         return result
 
     def list(self):
-        return [self.get(row["id"]) for row in self.storage.list()]
+        """The runs of the user kept in the archive: the removed ones are in the history (MFL053, E1)."""
+        meta = self.storage.metadata()
+        return [self.get(row["id"], meta) for row in self.storage.list(self.owner)]
 
     def retry(self, run_id, overrides=None):
-        row = self.storage.get(run_id)
+        row = self.row(run_id)
         if row["state"] not in TERMINAL:
             raise StorageError("Only terminal runs can be retried")
         opts = stored_options(row["options"])
@@ -454,9 +580,19 @@ class Service:
         except EngineError as exc:
             raise refused(exc) from None
         new_id, attempt = uuid.uuid4().hex, uuid.uuid4().hex
-        with self.storage.reservation('control', 65536), self.storage.connect() as conn:
-            now = time.time()
-            conn.execute("INSERT INTO runs (id,document_id,retry_of,attempt_id,options,state,created,updated,owner,scope_recorded) VALUES (?,?,?,?,?,'queued',?,?,?,0)", (new_id, row["document_id"], run_id, attempt, json.dumps(opts, allow_nan=False), now, now, OWNER))
+        # the room of its conversion checked as for an upload (E2); the check of the removal and the insert in one
+        # transaction under admission.lock, where remove_run marks a run (F.5 of the plan r2)
+        with self.storage.reservation('control', 65536, owner=self.owner, room=conversion_room(self.settings)):
+            with self.storage.lock('admission.lock'), self.storage.connect() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                current = conn.execute("SELECT r.removed, d.source_removed FROM runs r JOIN documents d "
+                                       "ON d.id=r.document_id WHERE r.id=? AND r.owner=?", (run_id, self.owner)).fetchone()
+                if current is None:
+                    raise StorageError("Run not found")
+                if current["removed"] is not None or current["source_removed"] is not None:
+                    raise Refused("run_removed")
+                now = time.time()
+                conn.execute("INSERT INTO runs (id,document_id,retry_of,attempt_id,options,state,created,updated,owner,scope_recorded,route) VALUES (?,?,?,?,?,'queued',?,?,?,0,?)", (new_id, row["document_id"], run_id, attempt, json.dumps(opts, allow_nan=False), now, now, self.owner, effective_route(source_format(row["source_path"]), opts)))
         return self.get(new_id)
 
     # --- conversion presets (MFL023 A5) ---------------------------------------------------------------
@@ -721,15 +857,250 @@ class Service:
 
     def cancel(self, run_id):
         with self.storage.connect() as conn:
-            conn.execute("UPDATE runs SET cancel=1,state=CASE WHEN state='queued' THEN 'cancelled' ELSE state END,updated=? WHERE id=? AND state IN ('queued','running')", (time.time(), run_id))
+            conn.execute("UPDATE runs SET cancel=1,state=CASE WHEN state='queued' THEN 'cancelled' ELSE state END,updated=? WHERE id=? AND owner=? AND state IN ('queued','running')", (time.time(), run_id, self.owner))
         return self.get(run_id)
 
     def invalidate(self, run_id, reason):
+        # never a removed run: it does not change (a trigger of schema 6), and its files are gone by design
         with self.storage.connect() as conn:
-            conn.execute("UPDATE runs SET bundle='invalid',error=?,updated=? WHERE id=?", (reason, time.time(), run_id))
+            conn.execute("UPDATE runs SET bundle='invalid',error=?,updated=? WHERE id=? AND owner=? AND removed IS NULL",
+                         (reason, time.time(), run_id, self.owner))
+
+    # --- pin, removal, history and quota (MFL053) -------------------------------------------------------------
+
+    def pin(self, run_id, pinned=True):
+        """Pin a run kept in the archive, in any state, or unpin it: a pinned run never expires and is not deleted.
+        A removed run answers `run_removed`."""
+        with self.storage.connect() as conn:
+            changed = conn.execute("UPDATE runs SET pinned=? WHERE id=? AND owner=? AND removed IS NULL",
+                                   (int(bool(pinned)), run_id, self.owner)).rowcount
+        if not changed:
+            self.row(run_id)                    # not found, or removed
+        return self.get(run_id)
+
+    def busy(self, attempt):
+        """Whether a commitment in `operations/` names the attempt or the result of `attempt`: a commitment the worker
+        keeps until Docker attests the end of its containers (B1)."""
+        from .capacity import records
+        names = ('attempts/' + attempt, 'results/' + attempt)
+        return any(p == n or p.startswith(n + '/') for record in records(self.storage) for p in record['paths']
+                   for n in names)
+
+    def remove_files(self, attempt, source_path=None):
+        """The files of a removed run (its result, its attempt, its ZIP) and, when given, the removed source of its
+        document; idempotent. True when something was there."""
+        root = self.storage.root
+        found = False
+        for name in ('results/' + attempt, 'attempts/' + attempt) + tuple(
+                'downloads/' + attempt + suffix for suffix in ('.zip', '.json', '.part')):
+            found |= remove_entry(root, name)
+        if source_path is not None:
+            found |= remove_entry(root, source_path)
+        return found
+
+    def remove_run(self, run_id, reason, skip_busy=False, system=False):
+        """Remove a run that has ended and is not pinned, with its key (F.4 of the plan r2): the run is marked in one
+        transaction, with the source of its document when no run of the document is kept, then the files go. The
+        locks are those of `bundle` (`zip-<a>.lock`, then `admission.lock`). `reason`: `expired` (the retention of
+        the worker, `system`, `skip_busy`: a run whose attempt is still held is left for the next sweep) or
+        `deleted` (the user). Returns the history entry of the run, or None for a run left to the next sweep."""
+        if reason not in ("expired", "deleted"):
+            raise ValueError("Unknown removal")
+        owner = None if system else self.owner      # the retention of the worker: global, the runs of every user
+        row = self.storage.get(run_id, owner)
+        attempt = row["attempt_id"]
+        with self.storage.lock('zip-' + attempt + '.lock'):
+            with self.storage.lock('admission.lock'):
+                with self.storage.connect() as conn:
+                    conn.execute('BEGIN IMMEDIATE')
+                    current = conn.execute("SELECT state, pinned, removed, document_id FROM runs WHERE id=? AND "
+                                           "(? IS NULL OR owner=?)", (run_id, owner, owner)).fetchone()
+                    if current is None:
+                        raise StorageError("Run not found")
+                    already = current["removed"] is not None
+                    if not already:
+                        if current["state"] not in TERMINAL:
+                            raise Refused("run_not_terminal")
+                        if current["pinned"]:
+                            raise Refused("run_pinned")
+                        if self.busy(attempt):
+                            if skip_busy:
+                                return None
+                            raise Refused("run_busy")
+                        now = time.time()
+                        conn.execute("UPDATE runs SET removed=?, removed_at=?, idempotency_key=NULL WHERE id=? AND "
+                                     "(? IS NULL OR owner=?) AND removed IS NULL AND pinned=0 AND state IN "
+                                     "('completed','failed','interrupted','cancelled')",
+                                     (reason, now, run_id, owner, owner))
+                        conn.execute("UPDATE documents SET source_removed=? WHERE id=? AND source_removed IS NULL AND "
+                                     "NOT EXISTS (SELECT 1 FROM runs WHERE document_id=? AND removed IS NULL)",
+                                     (now, current["document_id"], current["document_id"]))
+                source = self.storage.get(run_id, owner)
+                self.remove_files(attempt, source["source_path"] if source["source_removed"] is not None else None)
+        if already and not skip_busy:
+            raise Refused("run_removed")
+        return None if already else self.history_entry(self.storage.get(run_id, owner), self.retention_since())
+
+    def delete(self, run_id):
+        """`mdf delete`, `DELETE /api/v1/runs/{id}`: the run removed by its user; refused when it has not ended
+        (`run_not_terminal`), is pinned (`run_pinned`), was removed (`run_removed`) or its attempt is still held
+        (`run_busy`)."""
+        return self.remove_run(run_id, "deleted")
+
+    def resume_removals(self):
+        """Caller holds admission.lock: the files of the runs and sources removed whose files are still there (a
+        crash between the transaction and the files) go again. Returns how many entries were found."""
+        found = 0
+        with self.storage.connect() as conn:            # the worker: global, the removals of every user
+            runs = conn.execute("SELECT attempt_id FROM runs WHERE removed IS NOT NULL").fetchall()
+            sources = conn.execute("SELECT source_path FROM documents WHERE source_removed IS NOT NULL").fetchall()
+        for (attempt,) in runs:
+            found += self.remove_files(attempt)
+        for (path,) in sources:
+            found += remove_entry(self.storage.root, path)
+        return found
+
+    def history_entry(self, row, since):
+        """One entry of the history (F.6 of the plan r2): what a run was, also after its removal. `result_bytes` is
+        the sum of the artifacts of its manifest, which stays in the row; `gpu` the reserve and the bound of its
+        closed facts, an upper bound and never a bill."""
+        try:
+            manifest = json.loads(row["manifest"]) if row["manifest"] else None
+            result_bytes = sum(int(a["bytes"]) for a in manifest["artifacts"]) if manifest else None
+        except (ValueError, TypeError, KeyError):
+            result_bytes = None
+        try:
+            options = stored_options(row["options"])
+        except ValueError:
+            options = {}
+        try:
+            fmt = source_format(row["source_path"])
+        except IntegrityError:
+            fmt = None
+        facts = gpu_facts(row.get("gpu"))
+        return {"id": row["id"], "document_id": row["document_id"], "name": row["name"], "format": fmt,
+                "route": row["route"], "gpu_preset": options.get("gpu_preset") if isinstance(options, dict) else None,
+                "retry_of": row["retry_of"], "error": row["error"], "state": row["state"], "bundle": row["bundle"],
+                "quality": row["quality"], "archive": row["removed"] or "kept", "pinned": bool(row["pinned"]),
+                "created": row["created"], "finished": row["finished"], "removed_at": row["removed_at"],
+                "expires_at": expires_at(row, self.settings.retention_days, since),
+                "source_bytes": row["source_bytes"], "result_bytes": result_bytes,
+                "gpu": None if facts is None else {"reserve_cents": facts["reserve_cents"],
+                                                   "bound_cents": facts["bound_cents"],
+                                                   "note": "upper bound, not a bill"}}
+
+    def history(self, limit=None, before=None, state=None, route=None, archive=None, since=None, until=None):
+        """The history of the user (E10, F.6 of the plan r2): pages by key on `runs_history`, the newest first
+        (`created DESC, id DESC`). Filters: `state`, the effective `route`, `archive` (kept, expired, deleted),
+        `since` (included) and `until` (excluded) on `created`, in Unix seconds. `before`: the cursor of the page
+        before, bound to the same filters. A value out of form answers `history_invalid`."""
+        def number(value):
+            if value is None:
+                return None
+            if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+                raise Refused("history_invalid")
+            try:
+                value = float(value)
+            except ValueError:
+                raise Refused("history_invalid") from None
+            if not math.isfinite(value):
+                raise Refused("history_invalid")
+            return value
+        if limit is None:
+            size = HISTORY_LIMIT[0]
+        elif isinstance(limit, int) and not isinstance(limit, bool):
+            size = limit
+        elif isinstance(limit, str) and re.fullmatch(r"[0-9]{1,3}", limit):
+            size = int(limit)
+        else:
+            raise Refused("history_invalid")
+        if not 1 <= size <= HISTORY_LIMIT[1]:
+            raise Refused("history_invalid")
+        if (state is not None and state not in STATES or route is not None and route not in routes.CONVERTERS
+                or archive is not None and archive not in ARCHIVE):
+            raise Refused("history_invalid")
+        since, until = number(since), number(until)
+        if since is not None and until is not None and not since < until:
+            raise Refused("history_invalid")
+        filters = {"state": state, "route": route, "archive": archive, "since": since, "until": until}
+        bound = hashlib.sha256(json.dumps(filters, sort_keys=True).encode()).hexdigest()[:16]
+        where, args = ["r.owner=?"], [self.owner]
+        for column, value in (("r.state", state), ("r.route", route)):
+            if value is not None:
+                where.append(column + "=?")
+                args.append(value)
+        if archive == "kept":
+            where.append("r.removed IS NULL")
+        elif archive is not None:
+            where.append("r.removed=?")
+            args.append(archive)
+        if since is not None:
+            where.append("r.created>=?")
+            args.append(since)
+        if until is not None:
+            where.append("r.created<?")
+            args.append(until)
+        if before is not None:
+            try:
+                if not isinstance(before, str) or len(before) > 512:
+                    raise ValueError
+                cursor = json.loads(base64.urlsafe_b64decode(before + "=" * (-len(before) % 4)).decode())
+                if (not isinstance(cursor, dict) or set(cursor) != {"c", "i", "f"} or cursor["f"] != bound
+                        or not isinstance(cursor["i"], str) or isinstance(cursor["c"], bool)
+                        or not isinstance(cursor["c"], (int, float)) or not math.isfinite(cursor["c"])):
+                    raise ValueError
+            except (ValueError, UnicodeDecodeError):
+                raise Refused("history_invalid") from None
+            where.append("(r.created, r.id) < (?, ?)")
+            args += [cursor["c"], cursor["i"]]
+        with self.storage.connect() as conn:
+            rows = [dict(row) for row in conn.execute(
+                "SELECT r.*, d.name, d.source_path, d.source_bytes FROM runs r JOIN documents d ON d.id=r.document_id "
+                "WHERE " + " AND ".join(where) + " ORDER BY r.created DESC, r.id DESC LIMIT ?", (*args, size + 1))]
+        since_value = self.retention_since()
+        items = [self.history_entry(row, since_value) for row in rows[:size]]
+        following = None
+        if len(rows) > size:
+            last = rows[size - 1]
+            following = base64.urlsafe_b64encode(json.dumps(
+                {"c": last["created"], "i": last["id"], "f": bound}).encode()).decode().rstrip("=")
+        return {"items": items, "next": following}
+
+    def quota(self, user=None):
+        """The quota of a user and what it uses (E2, E10): its exception (`storage_mib`, or null), the default of the
+        instance, the effective quota and which one limits it, the bytes of the user and of the archive. `notice`
+        when the quota leaves no room for the largest upload with the room of its conversion."""
+        from .capacity import usage, user_quota
+        user = self.owner if user is None else user
+        quota = user_quota(self.storage, user) if isinstance(user, str) else None
+        if quota is None:
+            raise Refused("user_unknown")
+        with self.storage.lock('admission.lock'):
+            used, total = usage(self.storage, user)
+        largest = self.settings.upload_mib * 1048576 + 65536 + conversion_room(self.settings)
+        notice = None
+        if quota["effective_mib"] * 1048576 < largest:
+            notice = ("With this quota no upload of the largest size (MDF_UPLOAD_MIB) passes with the room of its "
+                      "conversion (%d MiB in all)" % -(-largest // 1048576))
+        return dict(quota, user=user, used_bytes=used, global_used_bytes=total, notice=notice)
+
+    def set_quota(self, user, storage_mib):
+        """The quota exception of a user, in MiB from 1 to `MDF_STORAGE_MIB`, or None for the default; at once,
+        with the product running (`quota_invalid`, `user_unknown`)."""
+        if storage_mib is not None and (type(storage_mib) is not int
+                                        or not 1 <= storage_mib <= self.settings.storage_mib):
+            raise Refused("quota_invalid")
+        if not isinstance(user, str):
+            raise Refused("user_unknown")
+        with self.storage.connect() as conn:
+            changed = conn.execute("UPDATE users SET storage_mib=?, updated=? WHERE id=?",
+                                   (storage_mib, time.time(), user)).rowcount
+        if not changed:
+            raise Refused("user_unknown")
+        return self.quota(user)
 
     def verified_files(self, run_id):
-        row = self.storage.get(run_id)
+        row = self.row(run_id)
         if row["state"] != "completed" or row["bundle"] not in {"ready", "unchecked"}:
             raise StorageError("Ordinary bundle unavailable for this state")
         try:
@@ -753,7 +1124,15 @@ class Service:
             self.read_failure(run_id, exc)
         return row, manifest, paths
 
+    def deliver(self, name):
+        """Caller holds the zip lock of the run: the ZIP opened for its reader (E1). The lock goes after the opening;
+        a removal after it leaves the descriptor valid, and the download ends whole."""
+        stream, size = open_stream(self.storage.root, name)
+        return OpenBundle(stream, size, name)
+
     def bundle(self, run_id):
+        """The ZIP of a run, built once and verified at every delivery, as an open stream (`OpenBundle`: stream,
+        size, name) that the caller closes."""
         row, manifest, paths = self.verified_files(run_id)
         token = row['attempt_id']
         final_name = 'downloads/' + token + '.zip'
@@ -779,12 +1158,13 @@ class Service:
                     if isinstance(exc, OSError) and not corruption(exc):
                         raise ReadUnavailable('ZIP read temporarily unavailable; retry') from exc
                     raise StorageError('Cached ZIP unavailable; archive preserved') from exc
-                return self.storage.root / final_name
+                return self.deliver(final_name)
             # ZIP_STORED has a calculable upper bound, including headers and manifest.
             manifest_bytes = json_bytes(manifest)
             required = sum(p[2]['bytes'] for p in paths) + len(manifest_bytes) + sum(
                 512 + 4 * len(p[0].encode()) for p in paths) + 65536
-            with self.storage.reservation('zip', required, token, (name, final_name, receipt_name)) as lease:
+            with self.storage.reservation('zip', required, token, (name, final_name, receipt_name),
+                                          owner=row['owner']) as lease:
                 with open_file(self.storage.root, name, 'xb') as output:
                     with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_STORED) as archive:
                         for member, path, expected in paths:
@@ -816,10 +1196,18 @@ class Service:
                     (self.storage.root / receipt_name).unlink()
                 write_json(self.storage.root, receipt_name, value)
                 rename(self.storage.root, name, final_name)
-            return self.storage.root / final_name
+            return self.deliver(final_name)
 
 
 SNAPSHOT_KEYS = {'stage', 'estimate_percent', 'phase', 'current', 'total', 'updated', 'last_advance'}
+
+
+def instant(value):
+    """A time of a snapshot written by the child, which is not trusted (MFL018 (d)): an integer from 0 to 2**53, or a
+    finite float. `math.isfinite` of a huge integer raises OverflowError."""
+    if type(value) is int:
+        return 0 <= value <= 2 ** 53
+    return type(value) is float and math.isfinite(value)
 
 
 def progress_view(state, stored, stall_seconds, now=None):
@@ -844,8 +1232,7 @@ def progress_view(state, stored, stall_seconds, now=None):
             or not 0 <= value['estimate_percent'] <= 100
             or not (value['phase'] is None or isinstance(value['phase'], str) and len(value['phase']) <= 64)
             or any(not (value[k] is None or type(value[k]) is int and value[k] >= 0) for k in ('current', 'total'))
-            or any(not (value[k] is None or type(value[k]) in (int, float) and math.isfinite(value[k]))
-                   for k in ('updated', 'last_advance'))):
+            or any(not (value[k] is None or instant(value[k])) for k in ('updated', 'last_advance'))):
         return None
     if value['stage'] == 'finishing':
         activity = ('Finishing: image checks and publication', 'Stopped while finishing')
@@ -975,10 +1362,15 @@ class Upload:
             dest = 'sources/' + self.token + '.' + self.ext
             with service.storage.connect() as conn:
                 conn.execute('BEGIN IMMEDIATE')
+                # E2: the quotas again with the size received, this upload counted for its bytes only, and the
+                # room of its conversion, with the rename and the INSERT (the queue holds no budget)
+                room = conversion_room(service.settings)
+                service.storage._capacity(room, owner=service.owner, room=room, settle=self.token, what='upload')
                 rename(service.storage.root, stage + '/body', dest)
                 now = time.time()
                 conn.execute('INSERT INTO documents (id,name,source_path,source_sha256,source_bytes,created,owner) VALUES (?,?,?,?,?,?,?)',
-                             (document_id, self.name[:255], dest, sha, self.size, now, OWNER))
-                conn.execute("INSERT INTO runs (id,document_id,attempt_id,idempotency_key,options,state,created,updated,owner,scope_recorded) VALUES (?,?,?,?,?,'queued',?,?,?,0)",
-                             (run_id, document_id, attempt_id, self.key, json.dumps(self.opts, allow_nan=False), now, now, OWNER))
+                             (document_id, self.name[:255], dest, sha, self.size, now, service.owner))
+                conn.execute("INSERT INTO runs (id,document_id,attempt_id,idempotency_key,options,state,created,updated,owner,scope_recorded,route) VALUES (?,?,?,?,?,'queued',?,?,?,0,?)",
+                             (run_id, document_id, attempt_id, scoped_key(service.owner, self.key), json.dumps(self.opts, allow_nan=False), now, now, service.owner,
+                              effective_route(EXTENSIONS[self.ext], self.opts)))
         return service.get(run_id)

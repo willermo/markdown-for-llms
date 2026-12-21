@@ -100,8 +100,12 @@ class ProductComposeTests(unittest.TestCase):
         self.assertEqual({name for name, s in self.services.items() if s.get("profiles")}, {"cli", "bench", "drivers"})
         for name in ("cli", "bench", "drivers"):
             self.assertEqual(self.services[name]["profiles"], ["tools"])
-        self.assertEqual(sorted(self.config["volumes"]), ["mdf-api", "mdf-cpu-server", "mdf-launcher", "mdf-models", "mdf-run",
-                                                          "mdf-settings", "mdf-vllm-models", "mdf-work"])
+        self.assertEqual(sorted(self.config["volumes"]), ["mdf-api", "mdf-cpu-server", "mdf-data", "mdf-launcher", "mdf-models",
+                                                          "mdf-run", "mdf-settings", "mdf-state", "mdf-vllm-models",
+                                                          "mdf-work"])
+        # MFL053: the archive and the state with the name of the project, which the receipt and `make backup` name
+        for which in ("data", "state"):
+            self.assertEqual(self.config["volumes"]["mdf-" + which]["name"], "%s_mdf-%s" % (self.config["name"], which))
 
     def test_one_published_port_on_the_loopback(self):
         ports = [(name, port) for name, s in self.services.items() for port in s.get("ports", [])]
@@ -367,6 +371,7 @@ class PublicComposeTests(unittest.TestCase):
         cls.services = cls.config["services"]
 
     def test_the_archive_and_the_state_are_named_volumes(self):
+        """MFL053: they are in compose.yaml itself; the public file changes nginx alone."""
         for name in ("api", "worker", "cli", "bench", "drivers"):
             kinds = {v["target"]: (v["type"], v["source"]) for v in mounts(self.services[name]) if v["target"] in ("/data", "/state")}
             self.assertEqual(kinds["/data"], ("volume", "mdf-data"), name)
@@ -390,6 +395,56 @@ class PublicComposeTests(unittest.TestCase):
             text = (ROOT / name).read_text()
             self.assertNotIn("compose.public.yaml", text, name)
         self.assertEqual(len(re.findall(r"compose\.public\.yaml", (ROOT / "scripts/check.sh").read_text())), 1)   # `config` only
+
+
+class AdminComposeTests(unittest.TestCase):
+    """MFL053: the services of the profile `admin` (`make backup`, `make restore`, `make backup-folders`, `make
+    config-put`, `make config-get`, what `make clean-archive` reads), as text of compose.yaml: scripts/check.sh saves
+    the configuration of the profile `tools`, which does not hold them. One base without network, key, socket,
+    setting or volume; each of the other three mounts what its name says, and only that (P5, step 1b: `compose run
+    -v NAME:PATH` would not give the name of the project to the volume, so the mounts are services)."""
+
+    @classmethod
+    def setUpClass(cls):
+        text = (ROOT / "compose.yaml").read_text()
+        cls.blocks = {}
+        for name in ("admin", "admin-data", "admin-state", "admin-archive"):
+            found = re.search(r"(?m)^  %s:.*\n((?:(?:    .*)?\n)+)" % re.escape(name), text)
+            assert found, name
+            cls.blocks[name] = found.group(1).rstrip("\n") + "\n"
+        cls.text = text
+
+    def test_one_base_without_network_key_socket_or_setting(self):
+        base = self.blocks["admin"]
+        self.assertRegex(self.text, r"(?m)^  admin: &admin$")
+        lines = [line.strip() for line in base.splitlines() if line.strip()]
+        self.assertEqual(lines, ["<<: *engine", "profiles: [admin]", "network_mode: none",
+                                 "mem_limit: ${MDF_COMPOSE_CLI_MEMORY:-4g}", "memswap_limit: ${MDF_COMPOSE_CLI_MEMORY:-4g}",
+                                 "pids_limit: 64", 'restart: "no"', "environment:", "HOME: /tmp", "tmpfs: [*tmp]",
+                                 'command: ["mdf", "--help"]'])
+
+    def test_each_mounts_what_its_name_says(self):
+        def lines(name):
+            return [line.strip() for line in self.blocks[name].splitlines() if line.strip()]
+        self.assertEqual(lines("admin-data"), ["<<: *admin", "volumes:", "- type: volume", "source: mdf-data",
+                                               "target: /data", "read_only: true"])
+        self.assertEqual(lines("admin-state"), ["<<: *admin", "volumes:", "- type: volume", "source: mdf-state",
+                                                "target: /state", "read_only: true"])
+        self.assertEqual(lines("admin-archive"), ["<<: *admin", "volumes:", "- *data", "- *state"])
+        for name, block in self.blocks.items():
+            for word in ("docker.sock", "env_file", "env-file", "networks", "group_add", "cap_add", "MDF_", "ports"):
+                self.assertNotIn(word, block.replace("MDF_COMPOSE_CLI_MEMORY", ""), (name, word))
+
+    def test_the_anchors_they_take_hold_no_volume_and_no_network(self):
+        """`*engine` and `*service` give the image, the user and the rules of every service: nothing to mount."""
+        for anchor in ("x-service: &service", "x-engine: &engine"):
+            found = re.search(r"(?m)^%s\n((?:    .*\n|  .*\n)+)" % re.escape(anchor), self.text)
+            self.assertIsNotNone(found, anchor)
+            for word in ("volumes", "networks", "environment", "env_file", "group_add", "cap_add"):
+                self.assertNotRegex(found.group(1), r"(?m)^  %s:" % word, (anchor, word))
+        volumes = re.search(r"(?m)^volumes:\n((?:  .*\n)+)", self.text).group(1)
+        self.assertRegex(volumes, r"(?m)^  mdf-data:$")
+        self.assertRegex(volumes, r"(?m)^  mdf-state:$")
 
 
 class TemplateTests(unittest.TestCase):

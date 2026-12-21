@@ -45,10 +45,29 @@ from .files import open_file
 
 # The commands that change the archive itself, with every service stopped (`Storage.configure`, `Storage.downgrade`)
 ARCHIVE_COMMANDS = ("configure", "downgrade-storage")
+# MFL053: the backup, the restore and the files of config/ of the state, in the one-off containers of the profile
+# `admin` (`make backup`, `make restore`, `make backup-folders`, `make config-put`, `make config-get`): no setting is
+# read, `settings.env` included, which `make clean` removes (E5)
+ADMIN_COMMANDS = ("backup", "backup-folders", "restore", "config")
 NO_SETTINGS = ("The settings of the last start are not there: `mdf %s` opens the archive with them. In the product "
                "they are settings.env, written at every start and removed by `make clean`: put the env file back as "
                "it was at the last start, run `make up` and then `make down`, and run this command again. Nothing "
                "was opened or changed.")
+
+
+def instant(text):
+    """Unix seconds of an ISO 8601 date or time of `mdf history` (MFL053, E10): a date `YYYY-MM-DD` is 00:00 UTC;
+    a time needs `Z` or its offset, without one it is refused (`history_invalid`)."""
+    from datetime import date, datetime, timezone
+    try:
+        if len(text) == 10:
+            return datetime.combine(date.fromisoformat(text), datetime.min.time(), timezone.utc).timestamp()
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        raise ServiceRefused("history_invalid") from None
+    if moment.tzinfo is None:
+        raise ServiceRefused("history_invalid", "A time of mdf history needs Z or its offset (or give a date)")
+    return moment.timestamp()
 
 
 def emit(value):
@@ -210,34 +229,39 @@ def archive_refusal(settings, previous=None):
     service opens it, made here first and without writing anything. A service that is refused leaves with 1, and
     compose would start it again for ever: the `config` step stops before that, with the reason and the way out.
     `previous`: the settings of the last start that passed, to name what changed (names, never values)."""
-    from . import legacy_identity
     from .settings import identity_names
+    from .storage import RESTORING
     root = Path(settings.data_root)
     try:
         info = root.stat()
     except OSError:
         return None                                 # no archive yet: the first service that opens it creates it
     if info.st_uid != os.getuid() or info.st_mode & 0o022:
-        return ("The folder of the archive must be yours and not writable by others (on the host: chmod go-w on the "
-                "folder of MDF_COMPOSE_DATA). Nothing was started or changed.")
+        return ("The root of the archive volume must be yours and not writable by others (`make up` runs `init`, which "
+                "gives it to you with mode 0700). Nothing was started or changed.")
+    if os.path.lexists(root / "restore.pending"):
+        return RESTORING                            # MFL053, E9: an interrupted restore stops every start
     try:
         config = json.loads((root / "identity.json").read_bytes())["config"]
     except FileNotFoundError:
         return None
     except (OSError, ValueError, KeyError, TypeError):
         return "The identity of the archive (identity.json) cannot be read. Nothing was started or changed."
-    if config == settings.identity() or config in legacy_identity.candidates(settings):
+    if config == settings.identity():
         return None
     changed = identity_names(previous, settings) if previous is not None else []
+    # MFL053: the archive is a volume, its identity.json no longer a file of the host: the identifier is said here
+    shown = config if isinstance(config, str) and len(config) == 64 and all(c in "0123456789abcdef" for c in config) \
+        else "ID"
     return ("The archive was created with other settings and refuses these: the settings that are part of the "
             "identity of an archive cannot change after it is created%s. Put the value of before back in the env "
-            "file, or keep this archive and start a new one in another folder (MDF_COMPOSE_DATA); only the storage "
-            "quota (MDF_STORAGE_MIB) can change, with `mdf configure` and the product stopped: `make down`, then "
-            "`mdf configure --expected-config ID --storage-mib N` (ID is the value of \"config\" in identity.json "
-            "of the archive), then the same N in the env file and `make up`; the steps are in "
+            "file, or keep this archive with `make backup` and start a new one (`make clean-archive`, then `make "
+            "up`); only the storage quota (MDF_STORAGE_MIB) can change, with `mdf configure` and the product "
+            "stopped: `make down`, then `mdf configure --expected-config %s --storage-mib N` (the identity of the "
+            "settings of this archive), then the same N in the env file and `make up`; the steps are in "
             "docs/how-to/run-in-containers.md, \"Settings that cannot change\". Nothing was started "
             "or changed: services that are running keep the settings of before."
-            % ((" (changed since the last start: %s)" % ", ".join(changed)) if changed else ""))
+            % ((" (changed since the last start: %s)" % ", ".join(changed)) if changed else "", shown))
 
 
 def settings_env(args):
@@ -261,7 +285,8 @@ def settings_env(args):
             previous = None
         refusal = archive_refusal(settings_of(text), previous)
     except ConfigurationError as exc:
-        emit({"error": str(exc), "code": "invalid_setting"})
+        # the closed code of the refusal when it has one (a GPU preset, MFL059 (c)), else invalid_setting
+        emit({"error": str(exc), "code": exc.code or "invalid_setting"})
         return 1
     if refusal is not None:
         emit({"error": refusal, "code": "invalid_setting"})
@@ -435,9 +460,9 @@ def main(argv=None):
     admin.add_argument('--storage-mib', type=int)
     downgrade = sub.add_parser('downgrade-storage')
     downgrade.add_argument('--expected-config', required=True)
-    downgrade.add_argument('--to-schema', type=int, default=2,
-                           help='database schema to return to, from 2 (the default) to the one before the current '
-                                'schema; 3 for the binary of schema 3')
+    downgrade.add_argument('--to-schema', type=int,
+                           help='database schema to return to, from 3 to the one before the current schema (the '
+                                'default); 3 for the binary of schema 3')
     convert = sub.add_parser("convert", help="convert one file with the engine into a directory, without the archive")
     convert.add_argument("file", nargs="+")
     convert.add_argument("--out", required=True, help="output directory, new or empty (with several files: one "
@@ -505,7 +530,53 @@ def main(argv=None):
     arm.add_argument("--confirm-transit", action="store_true", help="confirm that the page images leave the machine")
     gsub.add_parser("disarm", help="stop the GPU session of a preset; its jobs in progress and queued are cancelled"
                     ).add_argument("preset")
-    for name in ("show", "retry", "cancel", "download"):
+    history = sub.add_parser("history", help="the conversions of the archive, kept and removed, the newest first")
+    history.add_argument("--limit", type=int, help="entries of a page, from 1 to 200 (50)")
+    history.add_argument("--before", help="the cursor of the next page (`next` of the page before)")
+    history.add_argument("--state", help="queued, running, publishing, completed, failed, interrupted or cancelled")
+    history.add_argument("--route", help="the converter of the run (marker, pandoc, text, datalab...)")
+    history.add_argument("--archive", help="kept, expired or deleted")
+    history.add_argument("--since", help="created from this date or time (ISO 8601; a date is 00:00 UTC), included")
+    history.add_argument("--until", help="created before this date or time (ISO 8601), excluded")
+    quota = sub.add_parser("quota", help="the quota of a user of the archive and what it uses; an exception for it")
+    quota.add_argument("--user", help="the user (local, the only one)")
+    choice = quota.add_mutually_exclusive_group()
+    choice.add_argument("--storage-mib", type=int,
+                        help="an exception: the quota of the user, from 1 to MDF_STORAGE_MIB")
+    choice.add_argument("--default", action="store_true", help="no exception: the quota of the instance")
+    # MFL053 (App. E): backup, restore and config/ of the state; `make` runs them with the product stopped
+    for name, text in (("backup", "a backup of the archive and of the state into a new folder of --to (the product "
+                                  "stopped: `make backup`)"),
+                       ("backup-folders", "a backup of the state alone from a folder of before (`make backup-folders`)")):
+        p = sub.add_parser(name, help=text)
+        if name == "backup":
+            p.add_argument("--data", default="/data", help="the archive (the archive volume, /data)")
+            p.add_argument("--state", default="/state", help="the state (the state volume, /state)")
+        else:
+            p.add_argument("--from-state", required=True, help="the state folder of before, mounted read-only")
+        p.add_argument("--to", required=True, help="the folder of the backups")
+        for field in ("daemon", "context", "project"):
+            p.add_argument("--origin-" + field, help="the %s of the origin, recorded in the manifest" % field)
+    restore = sub.add_parser("restore", help="a backup verified (--check), restored into the volumes, or what a volume "
+                                             "holds (--inspect); `make restore BACKUP=...` runs the steps")
+    restore.add_argument("--from", dest="source", help="the folder of the backup, mounted read-only")
+    restore.add_argument("--check", action="store_true", help="verify the backup and write nothing")
+    restore.add_argument("--restore-id", help="the identifier of the restore the receipt of the host names")
+    restore.add_argument("--found-empty", help="the volumes found absent or empty before the restore (data,state)")
+    restore.add_argument("--inspect", choices=("data", "state"), help="what the volume holds, nothing written")
+    restore.add_argument("--data", default="/data")
+    restore.add_argument("--state", default="/state")
+    config = sub.add_parser("config", help="servers.json and the CA files of config/ of the state (`make config-put`, "
+                                           "`make config-get`)")
+    csub = config.add_subparsers(dest="action", required=True)
+    cput = csub.add_parser("put", help="write config/<name of FILE>: servers.json or a <name>.pem")
+    cput.add_argument("file")
+    cget = csub.add_parser("get", help="copy config/NAME into a new file")
+    cget.add_argument("name")
+    cget.add_argument("--out", required=True)
+    for p in (cput, cget):
+        p.add_argument("--state", default="/state")
+    for name in ("show", "retry", "cancel", "download", "pin", "unpin", "delete"):
         p = sub.add_parser(name)
         p.add_argument("id")
         if name == "retry":
@@ -548,6 +619,12 @@ def main(argv=None):
         except EngineError as exc:
             emit({"status": "refused", "error": exc.code.value, "out": args.out})
             return 1
+    if args.command in ADMIN_COMMANDS:
+        if args.command == "config":
+            from .config_files import main as config_main
+            return config_main(args)
+        from .archive_backup import main as admin_main
+        return admin_main(args)
     if args.command == "settings-env":
         if args.env_file is None:
             emit({"error": "settings-env needs --env-file"})
@@ -647,14 +724,29 @@ def main(argv=None):
             emit(service.retry(args.id, {"transit_confirmed": True} if args.confirm_transit else None))
         elif args.command in {"show", "cancel"}:
             emit(getattr(service, "get" if args.command == "show" else args.command)(args.id))
+        elif args.command in {"pin", "unpin"}:
+            emit(service.pin(args.id, args.command == "pin"))
+        elif args.command == "delete":
+            emit(service.delete(args.id))
+        elif args.command == "history":
+            # the same service as GET /api/v1/history; the times in ISO 8601 here, in Unix seconds there
+            emit(service.history(limit=args.limit, before=args.before, state=args.state, route=args.route,
+                                 archive=args.archive, since=None if args.since is None else instant(args.since),
+                                 until=None if args.until is None else instant(args.until)))
+        elif args.command == "quota":
+            if args.storage_mib is not None or args.default:
+                emit(service.set_quota(args.user or service.owner, None if args.default else args.storage_mib))
+            else:
+                emit(service.quota(args.user))
         elif args.command == "download":
+            # E1 of MFL053: the ZIP is open before the copy starts; a removal after that leaves it whole
             bundle = service.bundle(args.id)
-            destination = Path(args.output).absolute()
-            mode = "r+b" if args.overwrite and destination.exists() else "xb"
-            with open_file(destination.parent, destination.name, mode) as output:
-                if mode == "r+b":
-                    output.truncate(0)
-                with bundle.open("rb") as stream:
+            with bundle.stream as stream:
+                destination = Path(args.output).absolute()
+                mode = "r+b" if args.overwrite and destination.exists() else "xb"
+                with open_file(destination.parent, destination.name, mode) as output:
+                    if mode == "r+b":
+                        output.truncate(0)
                     shutil.copyfileobj(stream, output)
             emit({"path": args.output, "run": service.get(args.id)})
         elif args.command == "submit":

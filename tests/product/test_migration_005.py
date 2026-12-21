@@ -27,27 +27,27 @@ class SchemaFiveTests(Base):
                      "(?,'local','modal-base','modal','mdf-surya','https://x.modal.run','/l/spend.jsonl',NULL,'[]','job',"
                      "'50.00',1179,?,0,0)", arm_id, state)
 
-    def test_a_new_archive_is_born_at_schema_5(self):
+    def test_a_new_archive_has_the_tables_of_schema_5(self):
         self.open()
         snap = self.snapshot()
-        self.assertEqual((storage.SCHEMA, snap[1], snap[2]), (5, 5, fresh(*CURRENT)))
+        self.assertEqual((snap[1], snap[2]), (storage.SCHEMA, fresh(*CURRENT)))   # the current schema, 6 since MFL053
         names = {row[1] for row in snap[2]}
         self.assertLessEqual({"gpu_sessions", "gpu_requests"}, names)
         with sqlite3.connect(self.root / "archive.sqlite3") as conn:
             self.assertIn("gpu", [r[1] for r in conn.execute("PRAGMA table_info(runs)")])
         conn.close()
 
-    def test_an_archive_of_schema_3_goes_to_5_and_back(self):
+    def test_an_archive_of_schema_3_goes_up_and_back_through_4(self):
         self.make(3)
         before = self.snapshot()
         self.open()
         up = self.snapshot()
-        self.assertEqual((up[0], up[1], up[2], up[3]), (before[0], 5, fresh(*CURRENT), before[3]))
+        self.assertEqual((up[0], up[1], up[2], up[3]), (before[0], storage.SCHEMA, fresh(*CURRENT), before[3]))
         self.assertEqual(Storage.downgrade(self.settings, self.settings.identity(), 4)["schema"], 4)
         mid = self.snapshot()
         self.assertEqual((mid[0], mid[1], mid[2]), (before[0], 4, fresh("001", "002", "003", "004")))
         self.open()
-        code, out = self.downgrade_cli("--to-schema", "3")                  # two levels: 5 to 4 to 3
+        code, out = self.downgrade_cli("--to-schema", "3")                  # up again, then every level down to 3
         self.assertEqual((code, out["schema"]), (0, 3))
         down = self.snapshot()
         self.assertEqual(down, (before[0], 3, fresh("001", "002", "003"), before[3]))
@@ -93,7 +93,7 @@ class SchemaFiveTests(Base):
         conn.close()
         self.assertEqual(storage.V3_OPTIONS, tuple(V3_OPTIONS))
 
-    def test_an_interrupted_upgrade_to_5_is_completed_by_the_next_opening(self):
+    def test_an_interrupted_upgrade_through_5_is_completed_by_the_next_opening(self):
         from unittest.mock import patch
         self.make(3)
         before = self.snapshot()
@@ -108,7 +108,7 @@ class SchemaFiveTests(Base):
                 self.open()
         self.assertEqual(self.snapshot(), before)                      # one transaction: nothing of 004 and 005 stays
         self.open()
-        self.assertEqual(self.snapshot()[1:3], (5, fresh(*CURRENT)))
+        self.assertEqual(self.snapshot()[1:3], (storage.SCHEMA, fresh(*CURRENT)))
 
 
 if __name__ == "__main__":

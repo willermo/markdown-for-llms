@@ -123,6 +123,11 @@ CLAUDE.local.md
 # Local paths of this machine for scripts/full-check.sh
 .full-check.env
 
-# Archive and state of a local product in containers (MFL051; bind mounts of the compose project)
+# Archive and state of a local product in containers before MFL053 (bind mounts of the compose project): a checkout
+# that has not moved them to the named volumes yet keeps them here
 /data/
 /state/
+# MFL053: the receipt of the Docker daemon of the archive and the state (and its temporary files), and the backups
+/.docker-daemon
+/.docker-daemon.*
+/backups/
