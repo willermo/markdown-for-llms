@@ -16,8 +16,8 @@ parser of today wants them, and then becomes the driver (`exec`: the signals of 
 Refused with exit 2 and `invalid_setting` before any call: ARGS empty; an option this entry sets already in ARGS; a
 `SUB` other than the three; with `run` a cap C empty or 0 ("MDF_GPU_CAP_USD_RUNPOD is 0 or not set in .env: set the
 caps first"); the data of the image (`presets.json` and the manifest of the weights) other than those of the checkout
-(`--expect-data`, the git ids that `make` computes): "the image was not built from this checkout: make up". It makes L
-(0700) when missing. An alignment check, not a security one. `--preset` the user writes in ARGS; the session passes it
+(`--expect-data`, the git ids that `make` computes): "the image was not built from this checkout: make up". L is
+the mount point of the ledger folder (MFL067 B): a private folder of the user, made 0700 only when missing. An alignment check, not a security one. `--preset` the user writes in ARGS; the session passes it
 to the driver it wraps. The sessions of Modal stay as they are."""
 import argparse
 from decimal import Decimal, InvalidOperation
@@ -115,7 +115,8 @@ def main(argv=None, execv=os.execv, root=HERE, out=None):
         out.write(json.dumps({"code": "invalid_setting", "detail": str(exc)}, sort_keys=True) + "\n")
         out.flush()
         return 2
-    Path(ns.ledger_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
+    from .providers import private_dir
+    private_dir(ns.ledger_dir)                           # E1 (MFL067 B): the mount point of the ledger, checked
     execv(cmd[0], cmd)
     return 0                                             # only with the execv of a test
 

@@ -5,7 +5,6 @@ of the fake clock, with the disarm, the zero, the code of the job and a window n
 nothing. It detects; the gate of the boot module is what keeps a page off a worker outside."""
 from pathlib import Path
 import sys
-import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -15,6 +14,29 @@ try:
     from markdown_for_llms.gpu.lifecycle import PLACEMENT_EVERY_S
 except ImportError:                     # MFL056: on the base of the run the tests fail, never the collection
     PLACEMENT_EVERY_S = None
+
+
+class Passes:
+    """The passes of the clock thread over `watch_placement` of a session, counted. The thread reads the provider in a
+    pass (a child process, of any length) and decides on what it read before the pass returns: a pass that begins after
+    a move of the fake clock and returns has made the reading of that move, and has decided on it."""
+
+    def __init__(self, s):
+        self.begun = self.ended = 0
+        self.closing, self.watch = s.state.closing, s.watch_placement
+        s.watch_placement = self
+
+    def __call__(self):
+        self.begun += 1
+        try:
+            self.watch()
+        finally:
+            self.ended = self.begun
+
+    def whole(self):
+        """Wait for a pass that begins from now on to return, or for the close, after which no pass begins."""
+        n = self.begun + 1
+        wait_for(lambda: self.ended >= n or self.closing.is_set(), what="a pass of the clock thread")
 
 
 class PlacementTests(unittest.TestCase):
@@ -28,11 +50,19 @@ class PlacementTests(unittest.TestCase):
         w = inst.worker()
         s = w.gpu.open(inst.preset_name, "job")
         self.assertEqual(s.admitted, ["CA-MTL-1", "EU-SE-1", "US-CA-2", "US-IL-1"])
+        self.passes = Passes(s)
+        self.passes.whole()                                           # the first reading, made as soon as it is armed
+        self.assertEqual(s.placement["last"], inst.clocks.wall())
+        self.assertFalse(s.state.closing.is_set())
         return inst, w, s
 
     def tick(self, inst, s, seconds=PLACEMENT_EVERY_S or 30):
+        """One move of the fake clock and its reading, made at the time of the move and decided on: the next move never
+        falls into a reading still running, which would be one reading for two moves, or over the budget of its child."""
+        at = inst.clocks.wall() + (seconds + 1)
         inst.clocks.advance(seconds + 1)
-        time.sleep(0.2)
+        self.passes.whole()
+        self.assertEqual(s.placement["last"], at)
 
     def closed_by(self, inst, w, s, reason):
         wait_for(lambda: s.state.closing.is_set(), within=10, what="the close of the session")
@@ -58,6 +88,7 @@ class PlacementTests(unittest.TestCase):
         inst, w, s = self.opened()
         inst.change(workers=[{"id": "w1", "status": "RUNNING", "data_center": None}])
         self.tick(inst, s)
+        self.assertEqual(s.placement["unplaced"], {"w1": 1})
         self.assertFalse(s.state.closing.is_set())                    # one reading: a null is never a proof
         self.tick(inst, s)
         self.closed_by(inst, w, s, "worker_outside_data_centers")

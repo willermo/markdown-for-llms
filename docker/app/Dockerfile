@@ -29,8 +29,8 @@
 #   dev     git, for the steps of the full check that read the checkout (O, S).
 # arm64 is expected to build and is not proven; the checks of the interpreter below are amd64 only,
 # like the guard they repeat (scripts/diagnostics/run-a001-fase0-uv/guard_product_inputs.py).
-ARG BASE=debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
-ARG SNAPSHOT=20261113T000000Z
+ARG BASE=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+ARG SNAPSHOT=20261221T000000Z
 ARG ENGINE_PACKAGES="ca-certificates curl fontconfig fonts-dejavu-mono fonts-noto-core libfontconfig1 libglib2.0-0t64 libharfbuzz-subset0 libharfbuzz0b libpango-1.0-0 libpangoft2-1.0-0"
 ARG DEV_PACKAGES="git"
 

@@ -631,9 +631,9 @@ class Session:
                 info.update(saved=None, secret_found=sum(n for _, n in found), scan_errors=len(errors))
                 self.note("worker-log-withheld", secret_found=info["secret_found"], scan_errors=len(errors))
                 return info
-            dest = self.log_dir() / row["arm_id"] / "worker-log.txt"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src, dest)
+            # E1 (MFL067 B): each level 0700, the log 0600, also under the umask of the caller
+            dest = pv.private_levels(self.log_dir().parent, self.log_dir().name, row["arm_id"]) / "worker-log.txt"
+            pv.copy_private(src, dest)
             info.update(saved=str(dest), sha256=hashlib.sha256(dest.read_bytes()).hexdigest(),
                         gpus=worker_logs.gpus(dest))      # what each proxy found at its start (c7.14)
             self.note("worker-log-saved", path=str(dest), lines=info["lines"])

@@ -7,6 +7,11 @@ receipt and of the volumes on the daemon in use, what `make up`, the targets of 
 restore` and `make clean-archive` do (the table of App. C.2), with the messages of App. C.3. `backup_run`,
 `restore_run`, `backup_folders_run`, `clean_archive_run`, `config_put` and `config_get` are the recipes of the host.
 
+MFL067 B (C.5, Q7): `backup_run` takes the spend ledgers from the ledger folder, read-only, after the second wall (from
+the state volume when the folder is not there, and says so); `restore_run` compares a folder that is there with the
+backup before any volume is looked at (`ledger=differs` stops), and with LEDGER=new and no folder makes it from the
+backup in its sibling, published by one rename after the volumes, before the receipt loses `restoring=`.
+
 The functions run for real, in `sh`, against a fake `docker` (tests/unit/test_env_preflight.py): a volume is a file of
 FAKE_STATE with its labels; the one-off containers of the profile `admin` answer what the Python of the image answers
 (tests/product/test_backup_restore.py proves that side); every call is logged, so the order of the steps and the
@@ -17,7 +22,7 @@ from pathlib import Path
 import stat
 import subprocess
 
-from test_env_preflight import DAEMON_ID, OTHER_ID, HostTestCase
+from test_env_preflight import DAEMON_ID, EMPTY_SHA, OTHER_ID, HostTestCase
 
 FULL = "20261220T120000Z-0123456789abcdef0123456789abcdef"            # a backup of an archive (F1)
 STATE_ONLY = "20261220T120000Z-state-0a1b2c3d"                        # and of the state alone
@@ -42,6 +47,22 @@ case "$*" in
     case "$*" in
       *" admin mdf restore --from /backup --check")
         [ -z "${FAKE_CHECK_FAILS:-}" ] || { echo "restore: SHA256SUMS differs" >&2; exit 1; }; cat "$FAKE_STATE/check" ;;
+      # MFL067 B: the check against the ledger folder (FAKE_STATE/compare, by default the same), the spend ledgers of the
+      # backup into the sibling of the folder, the mount points, the scan of the second wall (FAKE_STATE/scan)
+      *" admin mdf restore --from /backup --check --ledger /ledger")
+        [ -z "${FAKE_CHECK_FAILS:-}" ] || { echo "restore: SHA256SUMS differs" >&2; exit 1; }; cat "$FAKE_STATE/check"; cat "$FAKE_STATE/compare" 2> /dev/null || echo "ledger=same" ;;
+      *" admin mdf restore --from /backup --ledger-into /ledger --restore-id "*)
+        [ -z "${FAKE_INTO_FAILS:-}" ] || { echo "restore: No space left on device" >&2; exit 1; }
+        into=; prev=
+        for a; do case "$prev:$a" in -v:*:/ledger) into=${a%:/ledger} ;; esac; prev=$a; done
+        for last; do :; done
+        (umask 077; mkdir -p "$into/gpu-ledger" "$into/bench/runs")
+        (umask 077; printf 'made=restored\nat=2026-12-21T12:00:00Z\nfrom=%s\nfiles=0\nfingerprint=%s\n' "$last" \
+          "$FAKE_EMPTY" > "$into/receipt")
+        printf 'files=0\nfingerprint=%s\n' "${FAKE_INTO_FP:-$FAKE_EMPTY}" ;;
+      *" admin-mounts") [ -z "${FAKE_MOUNTS_FAIL:-}" ] || { echo "mkdir: Read-only file system" >&2; exit 1; } ;;
+      *" --pull never admin-state sh -c "*)
+        cat "$FAKE_STATE/scan" 2> /dev/null || printf 'files=0\nfingerprint=%s\nmounts=ok\n' "$FAKE_EMPTY" ;;
       *" admin-data mdf restore --inspect data") cat "$FAKE_STATE/inspect-data" ;;
       *" admin-state mdf restore --inspect state") cat "$FAKE_STATE/inspect-state" ;;
       *" admin-archive mdf restore --from /backup --restore-id "*)
@@ -74,8 +95,8 @@ def check_lines(restore_id=FULL_ID, origin=OTHER_ID, context="default"):
     state_only = "-state-" in name
     confirm = name.split("-state-")[1] if state_only else name.split("-", 1)[1]
     return ("restore=%s\nconfirm=%s\narchive=%s\norigin_daemon=%s\norigin_context=%s\norigin_project=mycheckout_1\n"
-            "created=2026-12-20T12:00:00Z\nstate_files=2\ndata_files=%d\n"
-            % (restore_id, confirm, "none" if state_only else ARCHIVE, origin, context, 0 if state_only else 4))
+            "created=2026-12-20T12:00:00Z\nstate_files=2\ndata_files=%d\nledger_files=0\nledger_fingerprint=%s\n"
+            % (restore_id, confirm, "none" if state_only else ARCHIVE, origin, context, 0 if state_only else 4, EMPTY_SHA))
 
 
 class ReceiptCase(HostTestCase):
@@ -87,7 +108,7 @@ class ReceiptCase(HostTestCase):
         (bin_dir / "docker").chmod(0o755)
         self.log = self.base / "docker.log"
         self.log.write_text("")
-        self.env.update(FAKE_LOG=str(self.log), FAKE_CONTEXT="rootless")
+        self.env.update(FAKE_LOG=str(self.log), FAKE_CONTEXT="rootless", FAKE_EMPTY=EMPTY_SHA)
         self.file = self.checkout / ".docker-daemon"
         self.inspect("data")
         self.inspect("state")
@@ -253,8 +274,9 @@ class ReceiptTableTests(ReceiptCase):
                 # App. C.3, the first start: the exact text, with the prefix of the command
                 self.assertEqual(err, "%s: no archive and no receipt of this checkout on the Docker daemon %s (context "
                                       "rootless). If this is the first start on this machine: make bind-daemon "
-                                      "CONFIRM=new, then make up. If the archive is on another daemon: DOCKER_CONTEXT=<its "
-                                      "context> make up. To bring a backup here: make restore BACKUP=<folder>."
+                                      "CONFIRM=new, then make up (LEDGER=new only where there is no spend ledger yet). If "
+                                      "the archive is on another daemon: DOCKER_CONTEXT=<its context> make up. To bring a "
+                                      "backup here: make restore BACKUP=<folder>."
                                  % (said, DAEMON_ID))
                 self.assertFalse(self.file.exists())
         self.assertEqual(self.receipt("restore", STATE_ID), (0, "passed new= resume=0", ""))   # request 3
@@ -482,6 +504,7 @@ class RestoreTests(ReceiptCase):
         super().setUp()
         self.backup = self.base / "a backup"
         self.backup.mkdir(mode=0o700)
+        self.ledger()                     # MFL067 B: a ledger folder that holds the ledgers of the backup (`same`)
 
     def restore(self, rid=FULL_ID, env=None, origin=OTHER_ID):
         (self.fake_state / "check").write_text(check_lines(rid, origin))
@@ -622,6 +645,168 @@ class RestoreTests(ReceiptCase):
         status, out, err = self.run_("daemon_receipt check")
         self.assertEqual(status, 1)
         self.assertIn("is not finished", err)
+
+
+class LedgerBackupRestoreTests(ReceiptCase):
+    """MFL067 B (§8, C.5, App. A, Q7): the ledger folder in `backup_run` and `restore_run`."""
+
+    def setUp(self):
+        super().setUp()
+        self.backup = self.base / "a backup"
+        self.backup.mkdir(mode=0o700)
+        self.root = Path(self.env["MDF_COMPOSE_LEDGER_DIR"])
+        self.sibling = self.base / ".ledger.restore-partial"
+
+    def restore(self, ledger="", rid=FULL_ID, env=None):
+        (self.fake_state / "check").write_text(check_lines(rid))
+        self.log.write_text("")
+        return self.run_('restore_run "%s" "" "%s"' % (self.backup, ledger), env)
+
+    def index(self, mark):
+        calls = self.calls()
+        found = [n for n, call in enumerate(calls) if mark in call]
+        self.assertTrue(found, (mark, calls))
+        return found[0]
+
+    def test_a_backup_reads_the_folder_after_the_wall(self):
+        self.bind()
+        self.ledger()
+        status, out, err = self.run_("backup_run")
+        self.assertEqual(status, 0, err)
+        run, = [c for c in self.calls() if " admin-archive mdf backup " in c]
+        self.assertIn(" -v %s:/ledger:ro admin-archive mdf backup --to /backups " % self.root, run)
+        self.assertTrue(run.endswith(" --ledger /ledger"), run)
+        self.assertLess(self.index(" admin-state sh -c "), self.index(" admin-archive mdf backup "))
+        # a state volume with spend ledgers the folder does not account for: no backup
+        (self.fake_state / "scan").write_text("files=2\nfingerprint=%s\nmounts=ok\n" % ("b" * 64))
+        self.log.write_text("")
+        status, out, err = self.run_("backup_run")
+        self.assertEqual(status, 1)
+        self.assertIn("does not account for", err)
+        self.assertFalse([c for c in self.calls() if " admin-archive " in c])
+        # a cleaning of the volume begun (Q1), in a folder moved from it: stopped before any container
+        (self.fake_state / "scan").unlink()
+        label = "mycheckout_1_mdf-state@" + DAEMON_ID
+        (self.root / "receipt").write_text("made=moved\nat=x\nfrom=%s\nfiles=0\nfingerprint=%s\n" % (label, EMPTY_SHA))
+        for name, text in (("moved-from-volume.sha256", ""), ("cleaning", "fingerprint=%s\nvolume=%s\n" % (EMPTY_SHA, label))):
+            (self.root / name).write_text(text)
+            (self.root / name).chmod(0o600)
+        self.log.write_text("")
+        status, out, err = self.run_("backup_run")
+        self.assertEqual(status, 1)
+        self.assertIn("ledger-clean-volume", err)
+        self.assertFalse([c for c in self.calls() if c.startswith("compose ")])
+
+    def test_a_backup_without_the_folder_takes_the_ledgers_from_the_volume_and_says_so(self):
+        self.bind()
+        status, out, err = self.run_("backup_run")
+        self.assertEqual(status, 0, err)
+        self.assertIn("the spend ledgers are taken from the state volume mycheckout_1_mdf-state", out)
+        run, = [c for c in self.calls() if " admin-archive mdf backup " in c]
+        self.assertNotIn("/ledger", run)
+        self.assertFalse([c for c in self.calls() if " admin-state sh -c " in c])
+        self.assertFalse(self.root.exists())
+
+    def test_a_folder_that_differs_stops_the_restore_before_any_volume(self):
+        self.ledger()
+        (self.fake_state / "compare").write_text("ledger=differs\nledger_differs=gpu-ledger/spend.jsonl\n"
+                                                 "ledger_differs=gpu-ledger/volumes/global.json\n")
+        status, out, err = self.restore()
+        self.assertEqual(status, 1)
+        self.assertIn("does not hold the spend ledgers of the backup", err)
+        self.assertIn("  state/gpu-ledger/volumes/global.json", err)
+        check, = [c for c in self.calls() if " --check" in c]
+        self.assertIn(" -v %s:/backup:ro -v %s:/ledger:ro admin mdf restore --from /backup --check --ledger /ledger"
+                      % (self.backup, self.root), check)
+        self.assertFalse([c for c in self.calls() if c.startswith("volume ") or " init" in c])
+        self.assertEqual(self.volumes(), [])
+        self.assertFalse(self.file.exists())
+        # `extends`: the folder went on after the backup; it stays as it is
+        (self.fake_state / "compare").write_text("ledger=extends\n")
+        before = (self.root / "receipt").read_text()
+        status, out, err = self.restore()
+        self.assertEqual(status, 0, err)
+        self.assertIn("(extends): it stays as it is", out)
+        self.assertEqual((self.root / "receipt").read_text(), before)
+        self.assertFalse([c for c in self.calls() if " --ledger-into " in c])
+        self.assertLess(self.index(" admin-archive mdf restore "), self.index(" admin-mounts"))
+
+    def test_without_the_folder_a_restore_needs_ledger_new(self):
+        status, out, err = self.restore()
+        self.assertEqual(status, 1)
+        self.assertIn("make restore BACKUP=<folder> LEDGER=new", err)
+        self.assertFalse([c for c in self.calls() if c.startswith(("compose ", "buildx build", "volume "))])
+        status, out, err = self.restore("yes")
+        self.assertEqual(status, 1)
+        self.assertIn("LEDGER= is new", err)
+        self.assertFalse([c for c in self.calls() if c.startswith(("compose ", "buildx build", "volume "))])
+
+    def test_ledger_new_makes_the_folder_from_the_backup_after_the_volumes(self):
+        status, out, err = self.restore("new")
+        self.assertEqual(status, 0, err)
+        self.assertIn("ledger: %s, made from the backup (made=restored, 0 files" % self.root, out)
+        into, = [c for c in self.calls() if " --ledger-into " in c]
+        self.assertIn(" -v %s:/backup:ro -v %s:/ledger admin mdf restore --from /backup --ledger-into /ledger "
+                      "--restore-id %s" % (self.backup, self.sibling, FULL_ID), into)
+        order = [self.index(m) for m in (" --check", " -T init", " admin-archive mdf restore ", " admin-mounts",
+                                         " --ledger-into ")]
+        self.assertEqual(order, sorted(order))
+        self.assertFalse(self.sibling.exists())
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["bench", "gpu-ledger", "receipt"])
+        self.assertIn("made=restored\n", (self.root / "receipt").read_text())
+        self.assertNotIn("restoring", self.fields())
+        self.assertEqual(self.run_("ledger_check; echo $mdf_ledger_state"), (0, "present", ""))
+        # the same restore again: the folder is there, compared, never written over
+        before = (self.root / "receipt").read_text()
+        status, out, err = self.restore("new")
+        self.assertEqual(status, 0, err)
+        self.assertIn("LEDGER=new, and the ledger folder %s is there" % self.root, out)
+        self.assertIn("(same): it stays as it is", out)
+        self.assertFalse([c for c in self.calls() if " --ledger-into " in c])
+        self.assertEqual((self.root / "receipt").read_text(), before)
+
+    def test_an_interrupted_restore_of_the_ledgers_is_resumed_by_the_same_backup_alone(self):
+        status, out, err = self.restore("new", env={"FAKE_INTO_FAILS": "1"})
+        self.assertEqual(status, 1)
+        self.assertIn("nothing was published", err)
+        self.assertEqual(self.fields()["restoring"], FULL_ID)
+        self.assertTrue(self.sibling.is_dir())
+        self.assertFalse(self.root.exists())
+        self.assertIn("kind=restore\nbackup=%s\n" % FULL_ID, (self.sibling / "operation").read_text())
+        # every other command stops, and names the one that completes it
+        status, out, err = self.run_("ledger_check")
+        self.assertEqual(status, 1)
+        self.assertIn("make restore BACKUP=<the same backup> LEDGER=new", err)
+        # another backup: refused, the sibling kept (Q7)
+        self.inspect("data", inspect_lines(entries=5, pending=FULL_ID))
+        other = STATE_ID
+        self.bind(restoring=other)
+        status, out, err = self.restore("new", rid=other)
+        self.assertEqual(status, 1)
+        self.assertIn("not of this one", err)
+        self.assertTrue((self.sibling / "operation").is_file())
+        # the same backup: resumed and published
+        self.bind(restoring=FULL_ID)
+        status, out, err = self.restore("new")
+        self.assertEqual(status, 0, err)
+        self.assertIn("is not finished: it is resumed", out)
+        self.assertFalse(self.sibling.exists())
+        self.assertTrue((self.root / "receipt").is_file())
+        self.assertNotIn("restoring", self.fields())
+
+    def test_ledgers_written_aside_that_are_not_those_of_the_backup_are_not_published(self):
+        status, out, err = self.restore("new", env={"FAKE_INTO_FP": "c" * 64})
+        self.assertEqual(status, 1)
+        self.assertIn("are not those of the backup", err)
+        self.assertFalse(self.root.exists())
+        self.assertEqual(self.fields()["restoring"], FULL_ID)
+
+    def test_a_sibling_of_another_operation_stops_the_restore_before_the_backup_is_read(self):
+        (self.base / ".ledger.move-partial").mkdir(mode=0o700)
+        status, out, err = self.restore("new")
+        self.assertEqual(status, 1)
+        self.assertIn("make ledger-move", err)
+        self.assertFalse([c for c in self.calls() if c.startswith("compose ")])
 
 
 class CleanArchiveTests(ReceiptCase):
@@ -776,7 +961,8 @@ class RecipesTests(ReceiptCase):
                      'backup_folders_run "$(call GIVEN,STATE)" "$(BUILDER_GIVEN)"',
                      'clean_archive_run "$(CONFIRM)" "$(BUILDER_GIVEN)"', 'config_put "$(call GIVEN,FILE)"',
                      'config_get "$(call GIVEN,NAME)" "$(call GIVEN,OUT)"',
-                     'compose_environment "$(ENV)"; daemon_receipt check; gpu_drivers_ready'):
+                     'compose_environment "$(ENV)"; daemon_receipt check; ledger_check; ledger_wall frequent; '
+                     'gpu_drivers_ready'):
             with self.subTest(line=line):
                 self.assertIn(line, text)
         self.assertNotIn("daemon_binding", text)

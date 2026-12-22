@@ -22,6 +22,11 @@ J.5.3, J.6; E-2), against a `docker` that is not there.
   before any `compose run`; a receipt written again (the volumes are there) is said on stderr. `mdf backup` and
   `mdf restore FOLDER` are the commands of the host (`backup_run`, `restore_run`), before that check; `mdf config`
   runs without the launcher.
+- MFL067 B: after that check, the ledger folder (MDF_COMPOSE_LEDGER_DIR) and the second wall (`ledger_check`,
+  `ledger_wall frequent`), before any `compose run`: a folder that is not there or not valid, and a state volume with
+  spend ledgers the folder does not account for, give `invalid_setting`, exit 1, with the reason; a worker running with
+  the two binds of the folder is trusted without a container. `mdf ledger` is refused: it is `make ledger-move` and
+  `make ledger-clean-volume`.
 
 The script runs for real, in a synthetic checkout, with `docker` replaced by a recorder and the user of the host
 given by `fake_host` (E-7): the same answers on a host and in a container of a rootless daemon.
@@ -61,12 +66,29 @@ case "$*" in
     else echo "Error response from daemon: get $last: no such volume" >&2; exit 1; fi ;;
   "ps -a -q --filter label="*) [ -z "${FAKE_UP:-}" ] || echo c1 ;;
   *" ps --status running -q launcher") [ "${FAKE_NO_LAUNCHER:-}" = 1 ] || echo "launcher-container" ;;
+  # MFL067 B: the worker of the product with the two binds of the ledger folder (FAKE_NO_WORKER: not running), and
+  # the scan of the state volume (FAKE_SCAN: its lines)
+  *" ps --status running -q worker") [ "${FAKE_NO_WORKER:-}" = 1 ] || echo "worker-container" ;;
+  "inspect --format {{range .Mounts}}"*)
+    printf '/state/gpu-ledger=%s/gpu-ledger\n/state/bench/runs=%s/bench/runs\n' "$MDF_COMPOSE_LEDGER_DIR" "$MDF_COMPOSE_LEDGER_DIR" ;;
+  *" run --rm --no-deps -T --pull never admin-state sh -c "*) printf '%s\n' "$FAKE_SCAN" ;;
   *" run --rm "*) echo "ran in $(pwd)"; exit "${FAKE_EXIT:-0}" ;;
 esac
 exit 0
 '''
 DOCKER = DOCKER.replace("@DAEMON_ID@", DAEMON_ID)
 SETTINGS = "--env-file=/run/mdf/settings/settings.env"
+EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"     # the fingerprint of no file
+
+
+def make_ledger(root):
+    """MFL067 B: a ledger folder as `make up LEDGER=new` makes it."""
+    for folder in (root, root / "gpu-ledger", root / "bench", root / "bench" / "runs"):
+        folder.mkdir(mode=0o700)
+        folder.chmod(0o700)
+    (root / "receipt").write_text("made=new\nat=2026-12-21T12:00:00Z\nfrom=none\nfiles=0\nfingerprint=%s\n" % EMPTY_SHA)
+    (root / "receipt").chmod(0o600)
+    return root
 UID, GID = fake_host.FAKE_UID, fake_host.FAKE_GID                       # the user of the host (fake_host), not the process
 
 
@@ -100,8 +122,11 @@ class Base(unittest.TestCase):
         self.addCleanup(server.close)
         self.work = self.base / "my documents"
         self.work.mkdir()
+        self.ledger = make_ledger(self.base / "ledger")                       # MFL067 B
         self.env = {"PATH": "%s:%s" % (self.tools, os.environ.get("PATH", "/usr/bin:/bin")), "HOME": str(self.base),
-                    "FAKE_LOG": str(self.log), "FAKE_SOCKET": str(self.socket), "FAKE_VOLUMES": str(self.volumes), **host}
+                    "FAKE_LOG": str(self.log), "FAKE_SOCKET": str(self.socket), "FAKE_VOLUMES": str(self.volumes), **host,
+                    "MDF_COMPOSE_LEDGER_DIR": str(self.ledger),
+                    "FAKE_SCAN": "files=0\nfingerprint=%s\nmounts=ok" % EMPTY_SHA}
 
     def bind(self, ident, text=None):
         """The receipt of the checkout, as `make` writes it (MFL053, App. C.1), and its two volumes on the fake daemon
@@ -125,7 +150,8 @@ class Base(unittest.TestCase):
         return done, calls
 
     def run_call(self, calls):
-        runs = [call for call in calls if " run --rm " in call]
+        # the one run of the command; the scan of the second wall (MFL067 B, `admin-state`) is not it
+        runs = [call for call in calls if " run --rm " in call and " admin-state " not in call]
         self.assertEqual(len(runs), 1, calls)
         return runs[0]
 
@@ -177,13 +203,16 @@ class WrapperTests(Base):
         for command in (("configure", "--expected-config", identity, "--storage-mib", "30000"),
                         ("downgrade-storage", "--expected-config", identity, "--to-schema", "4")):
             with self.subTest(command=command[0]):
-                done, calls = self.mdf(*command, FAKE_NO_LAUNCHER="1")
+                # the product stopped: no launcher, no worker; the second wall reads the state volume (MFL067 B)
+                done, calls = self.mdf(*command, FAKE_NO_LAUNCHER="1", FAKE_NO_WORKER="1")
                 self.assertEqual((done.returncode, done.stderr), (0, ""))
                 prefix = "compose --progress quiet --env-file /dev/null --profile tools"
                 self.assertEqual(self.run_call(calls),
                                  "%s run --rm -T --no-deps --user %d:%d -v %s:%s -w %s cli mdf %s --keys-file=/run/mdf/env %s"
                                  % (prefix, UID, GID, self.work, self.work, self.work, SETTINGS, " ".join(command)))
-                self.assertFalse([call for call in calls if " ps " in call or " up" in call or " start" in call])
+                self.assertFalse([call for call in calls if (" ps " in call and "worker" not in call) or " up" in call
+                                  or " start" in call])
+                self.assertEqual(len([call for call in calls if " admin-state sh -c " in call]), 1)
                 # and with the launcher running they are not stopped by the wrapper either: the archive answers
                 done, calls = self.mdf(*command)
                 self.assertEqual(done.returncode, 0)
@@ -197,7 +226,7 @@ class WrapperTests(Base):
                 self.assertEqual((done.returncode, done.stderr), (0, ""))
                 self.assertTrue(self.run_call(calls).endswith(" cli mdf %s --keys-file=/run/mdf/env %s"
                                                               % (SETTINGS, " ".join(command))))
-                self.assertFalse([call for call in calls if " ps " in call])
+                self.assertFalse([call for call in calls if " ps " in call and "worker" not in call])
 
     def test_backup_and_restore_are_the_commands_of_the_host(self):
         """MFL053 (E.3, E.4): `mdf backup` and `mdf restore FOLDER` run `backup_run` and `restore_run`, with the product
@@ -226,7 +255,7 @@ class WrapperTests(Base):
                 done, calls = self.mdf(argument, FAKE_NO_LAUNCHER="1")
                 self.assertEqual(done.returncode, 0)
                 self.assertTrue(self.run_call(calls).endswith(" cli mdf %s --keys-file=/run/mdf/env %s" % (SETTINGS, argument)))
-                self.assertFalse([call for call in calls if " ps " in call])
+                self.assertFalse([call for call in calls if " ps " in call and "launcher" in call])
 
     def test_prepare_and_bench_have_their_own_command_line(self):
         for command in (("prepare", "--weights"), ("bench", "run", "--level", "quick")):
@@ -461,6 +490,53 @@ class InstallTests(Base):
         self.assertIn('install_cli "$(CURDIR)" "$(BIN)"', text)
         self.assertRegex(text, r"(?m)^install-cli:.*## \S")
         self.assertNotRegex(text, r"(?m)^cli:")                                 # there is no `make cli`
+
+
+
+class LedgerTests(Base):
+    """MFL067 B (App. A, Q2): the ledger folder the `cli` service mounts, and the second wall, before any `compose run`
+    of the command; `mdf ledger` is the business of `make`."""
+
+    def refused(self, done, calls, status, reason):
+        self.assertEqual(done.returncode, status, done.stderr)
+        answer = json.loads(done.stderr)
+        self.assertEqual(answer["code"], "invalid_setting")
+        self.assertIn(reason, answer["error"])
+        self.assertFalse([call for call in calls if " cli mdf " in call])
+
+    def test_the_commands_of_the_ledger_are_those_of_make(self):
+        for args in (("ledger", "move", "--into", "/ledger", "--from", "x"), ("ledger-move",), ("ledger-clean-volume",)):
+            with self.subTest(args=args[0]):
+                done, calls = self.mdf(*args)
+                self.refused(done, calls, 2, "make ledger-move, make ledger-clean-volume")
+                self.assertFalse([call for call in calls if " run " in call])
+
+    def test_a_folder_not_there_or_not_set_stops_before_the_cli(self):
+        os.rename(self.ledger, self.base / "elsewhere")
+        done, calls = self.mdf("routes")
+        self.refused(done, calls, 1, "is not there: nothing was mounted")
+        self.assertIn("make up LEDGER=new", json.loads(done.stderr)["error"])
+        self.assertFalse([call for call in calls if " run " in call])
+        done, calls = self.mdf("routes", MDF_COMPOSE_LEDGER_DIR="")
+        self.refused(done, calls, 1, "MDF_COMPOSE_LEDGER_DIR is not set")
+        done, calls = self.mdf("routes", MDF_COMPOSE_LEDGER_DIR="relative/ledger")
+        self.refused(done, calls, 1, "is not an absolute path")
+
+    def test_the_wall_trusts_a_bound_worker_and_reads_the_volume_otherwise(self):
+        done, calls = self.mdf("routes")                                      # the worker runs with the binds
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse([call for call in calls if " admin-state " in call])
+        self.run_call(calls)
+        done, calls = self.mdf("routes", FAKE_NO_WORKER="1")                 # no worker: the volume is read
+        self.assertEqual(done.returncode, 0, done.stderr)
+        scan, = [call for call in calls if " admin-state sh -c " in call]
+        self.assertIn(" --pull never ", scan)
+        self.assertLess(calls.index(scan), calls.index(self.run_call(calls)))
+        # a volume with spend ledgers the folder does not account for: stopped, the cli never run
+        foreign = "files=3\nfingerprint=%s\nmounts=ok" % ("a" * 64)
+        done, calls = self.mdf("routes", FAKE_NO_WORKER="1", FAKE_SCAN=foreign)
+        self.refused(done, calls, 1, "that the ledger folder %s does not account for" % self.ledger)
+        self.assertIn("make ledger-move", json.loads(done.stderr)["error"])
 
 
 if __name__ == "__main__":

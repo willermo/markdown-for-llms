@@ -19,8 +19,10 @@ import gzip
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -495,6 +497,57 @@ RECEIPT_FIELDS = ("volume_id", "volume_name", "manifest_sha256", "caches", "inve
 RECEIPT_MAX = 1 << 16
 
 
+# --- private folders and files of the ledger (MFL067 B, E1) --------------------------------------------------------
+# The gpu-ledger is a folder of the host (MDF_COMPOSE_LEDGER_DIR/gpu-ledger, bind-mounted on /state/gpu-ledger), checked
+# before every command that mounts it: every folder in it 0700 and every file 0600, whatever the umask of the process
+# that writes. So every level is made private one by one, never with `parents=True` (which gives the umask to the
+# levels above the last), and every file is written 0600.
+
+def private_dir(path):
+    """`path` as a private folder of this user (0700), created when missing; NotADirectoryError for a link or another
+    type, OSError for another owner (MFL023 B10). Its parent must be there."""
+    path = Path(path)
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError("not a private folder: %s" % path.name)
+    if info.st_uid != os.getuid():
+        raise OSError("not a private folder: %s" % path.name)
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        os.chmod(path, 0o700)
+    return path
+
+
+def private_levels(base_dir, *names):
+    """`base_dir`, then each of `names` under the previous one, every level a private folder (`private_dir`)."""
+    path = private_dir(base_dir)
+    for name in names:
+        path = private_dir(path / name)
+    return path
+
+
+def write_private(path, data):
+    """`path` written whole with `data` (text or bytes), mode 0600 whatever the umask, synced; never through a link."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(data.encode("utf-8") if isinstance(data, str) else data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return Path(path)
+
+
+def copy_private(src, dest):
+    """A copy of the file `src` at `dest`, mode 0600 (`write_private`)."""
+    return write_private(dest, Path(src).read_bytes())
+
+
 def receipt_path(receipts_dir, preset):
     return Path(receipts_dir) / (preset["volume"]["name"] + ".json")
 
@@ -502,10 +555,9 @@ def receipt_path(receipts_dir, preset):
 def write_receipt(receipts_dir, preset, doc):
     """The receipt of `preset` in `receipts_dir` (created 0700), mode 0600, written whole under a temporary name of
     the same local directory, then renamed; the fields of RECEIPT_FIELDS only."""
-    import os
     import tempfile
     folder = Path(receipts_dir)
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_levels(folder.parent, folder.name)            # E1: the ledger and its `volumes/`, each level 0700
     data = json.dumps({k: doc[k] for k in RECEIPT_FIELDS}, sort_keys=True).encode("utf-8")
     fd, tmp = tempfile.mkstemp(prefix=".receipt-", dir=str(folder))
     try:

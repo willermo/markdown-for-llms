@@ -24,10 +24,12 @@
 #                           mdf-bench-toolchain on the context `default`, else mdf-bench-toolchain-<context>. A builder
 #                           that builds on another daemon, or without the caps of toolchain.json, is refused with the
 #                           command that removes it; nothing is removed here
-#   compose_environment FILE [warn]   exports what compose.yaml interpolates: the name of the project (from the
-#                           directory), the identity of docker_identity, the port, the folder of the backups
-#                           (MDF_COMPOSE_BACKUP_DIR, ./backups, absolute) and the settings of `make` and compose that
-#                           FILE gives (MDF_COMPOSE_*). MFL053: the archive and the state are the named volumes
+#   compose_environment FILE [warn|server]   exports what compose.yaml interpolates: the name of the project (from
+#                           the directory), the identity of docker_identity, the port, the folder of the backups
+#                           (MDF_COMPOSE_BACKUP_DIR, ./backups, absolute), the folder of the spend ledgers
+#                           (MDF_COMPOSE_LEDGER_DIR, MFL067 B: mandatory, without a default, its string checked here;
+#                           `warn` and `server` mount none and export a path that is never there) and the settings of
+#                           `make` and compose that FILE gives (MDF_COMPOSE_*). MFL053: the archive and the state are the named volumes
 #                           <project>_mdf-data and <project>_mdf-state, and a line of FILE that sets MDF_COMPOSE_DATA
 #                           or MDF_COMPOSE_STATE, in every form env_value reads (env_sets), or either name in the
 #                           environment, stops with the way out (the move of the guide); with `warn` (`make down`,
@@ -46,15 +48,30 @@
 #                           the way out. The table of the decisions is App. C.2 of the plan of MFL053 (tranche B)
 #   archive_volumes         the two volumes of the checkout on the daemon in use, by their labels of compose:
 #                           mdf_volumes `both`, `none` or `partial`, mdf_present and mdf_absent
-#   backup_run [BUILDER]    `make backup`, `bin/mdf backup`: the product stopped, a backup into MDF_COMPOSE_BACKUP_DIR;
+#   backup_run [BUILDER]    `make backup`, `bin/mdf backup`: the product stopped, a backup into MDF_COMPOSE_BACKUP_DIR,
+#                           the spend ledgers from the ledger folder (from the state volume when it is not there yet);
 #                           the last line is `backup: <its folder>`
 #   backup_folders_run STATE [BUILDER]   `make backup-folders`: a backup of a state folder of before (only to move)
-#   restore_run BACKUP [BUILDER]   `make restore`, `bin/mdf restore`: a backup into the two volumes, absent or empty,
-#                           or the resume of the same restore; it writes the receipt for the daemon in use
+#   restore_run BACKUP [BUILDER] [LEDGER]   `make restore`, `bin/mdf restore`: a backup into the two volumes, absent or
+#                           empty, or the resume of the same restore; it writes the receipt for the daemon in use. The
+#                           spend ledgers: a ledger folder that is there must hold those of the backup (the same, or
+#                           a spend.jsonl* longer); without one, LEDGER=new makes it from the backup (MFL067 B)
 #   clean_archive_run CONFIRM [BUILDER]   `make clean-archive`: the archive volume, by the identifier of its archive;
 #                           after a restore not finished, only the volumes that restore found empty
 #   config_put FILE [BUILDER], config_get NAME OUT [BUILDER]   `make config-put`, `make config-get`: servers.json or
 #                           a <name>.pem in config/ of the state volume, and back into a new file
+#
+#   ledger_check [MODE]     MFL067 B, after compose_environment: the folder of the spend ledgers with a cap
+#                           (MDF_COMPOSE_LEDGER_DIR), only readings: its path (no link, no git work tree, folders above
+#                           of root or of the user and not writable by others, apart from the folder of the backups)
+#                           and the folder (a sibling of an operation interrupted, modes, entries, its receipt). MODE
+#                           `mount` (the default) wants it there; `backup`, `move`, `new` and `restore` admit it absent
+#   ledger_wall full|frequent [nomounts]   after ledger_check and the receipt: the state volume holds no spend ledger
+#                           the folder does not account for (the copy of a move, said); `frequent` trusts a worker
+#                           that runs with the two binds of the folder
+#   ledger_new_run, ledger_move_run [BUILDER], ledger_clean_volume_run CONFIRM [BUILDER]   `make up LEDGER=new`,
+#                           `make ledger-move`, `make ledger-clean-volume`: the folder made aside and published by one
+#                           rename, and the copy left in the volume after a move emptied
 #
 #   gpu_host_check          the GPUs of the user (MFL051 B): an amd64 daemon with the runtime of the NVIDIA
 #                           Container Toolkit; fails with the reason
@@ -225,6 +242,22 @@ docker_builder() {
   printf '%s\n' "$mdf_builder"
 }
 
+ledger_string_check() {   # PATH: MDF_COMPOSE_LEDGER_DIR as a string (MFL067 B): absolute, without ':' or a line
+  # break (it is mounted), canonical (no //, /./, /../ or / at the end) and not / itself
+  case "$1" in
+    /*) ;;
+    *) echo "MDF_COMPOSE_LEDGER_DIR is not an absolute path (.env does not expand ~): $1" >&2; return 1 ;;
+  esac
+  case "$1" in
+    *:*|*"
+"*) echo "MDF_COMPOSE_LEDGER_DIR has ':' or a line break: it cannot be mounted" >&2; return 1 ;;
+  esac
+  case "$1" in
+    /|*/|*//*|*/./*|*/.|*/../*|*/..)
+      echo "MDF_COMPOSE_LEDGER_DIR is not a canonical path (no //, /./ or /../, no / at the end, not /): $1" >&2; return 1 ;;
+  esac
+}
+
 compose_environment() {
   docker_identity || return 1
   mdf_top=$(pwd -P)
@@ -256,6 +289,24 @@ compose_environment() {
     [ -n "$mdf_given" ] || mdf_given=$(env_value "$1" "$mdf_name")
     eval "$mdf_name=\$mdf_given"
   done
+  # MFL067 B: the folder of the spend ledgers with a cap, mandatory and without a default (a wrong default would be an
+  # empty ledger, and the caps would start again from zero); here its string, the folder itself in ledger_check. `warn`
+  # (`make down`, `make clean`) and `server` (`make server-*`, on the machine of the GPU) mount no ledger: a path that
+  # is never there, so that compose interpolates and any mount of it fails closed
+  case "${2:-}" in
+    warn|server) MDF_COMPOSE_LEDGER_DIR=/nonexistent/mdf-ledger-unset ;;
+    *)
+      mdf_given=${MDF_COMPOSE_LEDGER_DIR:-}
+      [ -n "$mdf_given" ] || mdf_given=$(env_value "$1" MDF_COMPOSE_LEDGER_DIR)
+      if [ -z "$mdf_given" ]; then
+        echo "MDF_COMPOSE_LEDGER_DIR is not set (in $1 or in the environment): the folder of the spend ledgers with a cap," \
+          "an absolute path outside every git work tree (.env.example; docs/how-to/run-in-containers.md, \"The spend" \
+          "ledgers on the host\"). A checkout of before: set it, then make ledger-move; a new machine: make up LEDGER=new" >&2
+        return 2
+      fi
+      ledger_string_check "$mdf_given" || return 2
+      MDF_COMPOSE_LEDGER_DIR=$mdf_given ;;
+  esac
   : "${MDF_COMPOSE_BACKUP_DIR:=./backups}" "${MDF_PORT:=23465}" "${MDF_UPLOAD_MIB:=50}"
   case "$MDF_COMPOSE_BACKUP_DIR" in /*) ;; *) MDF_COMPOSE_BACKUP_DIR=$mdf_top/${MDF_COMPOSE_BACKUP_DIR#./} ;; esac
   for mdf_name in MDF_PORT MDF_UPLOAD_MIB; do
@@ -266,7 +317,8 @@ compose_environment() {
   MDF_COMPOSE_BODY_MIB=$((MDF_UPLOAD_MIB + 8))
   # the identity and the socket are exported by docker_identity
   export MDF_COMPOSE_ENV_FILE MDF_COMPOSE_BACKUP_DIR MDF_COMPOSE_MAX_CHILDREN MDF_COMPOSE_API_MEMORY \
-    MDF_COMPOSE_WORKER_MEMORY MDF_COMPOSE_CLI_MEMORY MDF_COMPOSE_GPU_MEMORY MDF_PORT MDF_COMPOSE_BODY_MIB COMPOSE_PROJECT_NAME
+    MDF_COMPOSE_WORKER_MEMORY MDF_COMPOSE_CLI_MEMORY MDF_COMPOSE_GPU_MEMORY MDF_PORT MDF_COMPOSE_BODY_MIB COMPOSE_PROJECT_NAME \
+    MDF_COMPOSE_LEDGER_DIR
 }
 
 env_sets() {   # FILE NAME: whether a line of FILE sets NAME, in every form env_value reads (MFL053, F4)
@@ -396,8 +448,8 @@ receipt_other() {   # C.3: the archive is on another daemon, and the three ways 
 
 receipt_first_start() {   # WHO: C.3, no archive and no receipt on the daemon in use
   echo "$1: no archive and no receipt of this checkout on the Docker daemon $mdf_id (context $mdf_context)." \
-    "If this is the first start on this machine: make bind-daemon CONFIRM=new, then make up." \
-    "If the archive is on another daemon: DOCKER_CONTEXT=<its context> make up." \
+    "If this is the first start on this machine: make bind-daemon CONFIRM=new, then make up (LEDGER=new only where there" \
+    "is no spend ledger yet). If the archive is on another daemon: DOCKER_CONTEXT=<its context> make up." \
     "To bring a backup here: make restore BACKUP=<folder>." >&2
 }
 
@@ -584,15 +636,28 @@ backup_name() {   # the name the container gave (name=...) as the path of the ho
 
 backup_run() {
   # [BUILDER] (MFL053, App. E.3): `make backup` and `bin/mdf backup`. The receipt and the two volumes on the daemon in
-  # use, the product stopped, the folder of the backups; then `mdf backup` in `admin-archive` with that folder alone
-  # mounted. The last line is the folder of the backup on the host
+  # use, the product stopped, the ledger folder (MFL067 B), the folder of the backups; then `mdf backup` in
+  # `admin-archive` with that folder mounted, and the ledger folder read-only after the second wall. Without the ledger
+  # folder (a checkout of before `make ledger-move`) the spend ledgers are taken from the state volume, as before, and
+  # it is said. The last line is the folder of the backup on the host
   daemon_receipt check || return 1
   product_stopped backup || return 1
+  ledger_check backup || return 1
   backup_dir_ready || return 1
   engine_image "${1:-}" || return 1
-  mdf_out=$(admin_run -v "$MDF_COMPOSE_BACKUP_DIR:/backups" admin-archive mdf backup --to /backups \
-      --origin-daemon "$mdf_id" --origin-context "$mdf_context" --origin-project "$COMPOSE_PROJECT_NAME") \
-    || { echo "backup: stopped (above); a folder <name>.partial, if one is left, is not a backup" >&2; return 1; }
+  if [ "$mdf_ledger_state" = present ]; then
+    ledger_wall full nomounts || return 1
+    mdf_out=$(admin_run -v "$MDF_COMPOSE_BACKUP_DIR:/backups" -v "$mdf_ledger:/ledger:ro" admin-archive mdf backup \
+        --to /backups --origin-daemon "$mdf_id" --origin-context "$mdf_context" --origin-project "$COMPOSE_PROJECT_NAME" \
+        --ledger /ledger) \
+      || { echo "backup: stopped (above); a folder <name>.partial, if one is left, is not a backup" >&2; return 1; }
+  else
+    echo "backup: the ledger folder $mdf_ledger is not there: the spend ledgers are taken from the state volume" \
+      "${COMPOSE_PROJECT_NAME}_mdf-state, as before make ledger-move"
+    mdf_out=$(admin_run -v "$MDF_COMPOSE_BACKUP_DIR:/backups" admin-archive mdf backup --to /backups \
+        --origin-daemon "$mdf_id" --origin-context "$mdf_context" --origin-project "$COMPOSE_PROJECT_NAME") \
+      || { echo "backup: stopped (above); a folder <name>.partial, if one is left, is not a backup" >&2; return 1; }
+  fi
   backup_name
 }
 
@@ -614,27 +679,67 @@ backup_folders_run() {
 }
 
 restore_run() {
-  # BACKUP [BUILDER] (MFL053, App. E.4 with F1 and F2): `make restore` and `bin/mdf restore`. In order: the folder; the
-  # receipt and the product stopped; the backup verified in `admin`, which mounts no volume (nothing is written and no
-  # volume is made when it is refused); the receipt says whether a restore of this backup is not finished (a resume),
-  # before the volumes are looked at; a first restore wants the two volumes absent or empty, looked at by
-  # `admin-data` and `admin-state`; the origin of the backup (never a stop); `init` makes the missing volumes (line
-  # 1a); the receipt with `restoring=`; `mdf restore` in `admin-archive` (restore.pending, the state, the archive,
-  # its database, its identity, verified); the receipt without `restoring=`
+  # BACKUP [BUILDER] [LEDGER] (MFL053, App. E.4 with F1 and F2; MFL067 B, C.5): `make restore` and `bin/mdf restore`.
+  # In order: the folder; the receipt and the product stopped; the ledger folder, absent only with LEDGER=new; the
+  # backup verified in `admin`, which mounts no volume (nothing is written and no volume is made when it is refused),
+  # and the ledger folder that is there compared with it, read-only: one that does not hold the spend ledgers of the
+  # backup (ledger=differs) stops here, before any volume is looked at; the receipt says whether a restore of this
+  # backup is not finished (a resume), before the volumes are looked at; a first restore wants the two volumes absent
+  # or empty, looked at by `admin-data` and `admin-state`; the origin of the backup (never a stop); `init` makes the
+  # missing volumes (line 1a); the receipt with `restoring=`; `mdf restore` in `admin-archive` (restore.pending, the
+  # state without the spend ledgers, the archive, its database, its identity, verified); the mount points of the
+  # ledger folder (`admin-mounts`); with LEDGER=new and no folder, the spend ledgers of the backup into its sibling,
+  # published by one rename; the receipt without `restoring=`
   [ -n "${1:-}" ] || { echo "restore: BACKUP=<the folder of a backup> (the folder \`make backup\` printed)" >&2; return 1; }
+  case "${3:-}" in
+    ""|new) ;;
+    *) echo "restore: LEDGER= is new (the ledger folder made from the backup) or not given" >&2; return 1 ;;
+  esac
   mdf_backup=$(absolute "$1")
   mountable restore "$mdf_backup" || return 1
   folder_of_user restore "$mdf_backup" || return 1
   daemon_in_use || return 1
   receipt_read || return 1
   product_stopped restore || return 1
+  if [ "${3:-}" = new ]; then ledger_check restore || return 1; else ledger_check || return 1; fi
+  if [ "${3:-}" = new ] && [ "$mdf_ledger_state" = present ]; then
+    echo "restore: LEDGER=new, and the ledger folder $mdf_ledger is there: it is never written over; it is compared" \
+      "with the backup"
+  fi
   engine_image "${2:-}" || return 1
-  mdf_out=$(admin_run -v "$mdf_backup:/backup:ro" admin mdf restore --from /backup --check) \
-    || { echo "restore: the backup is refused (above): nothing was written, no volume was made" >&2; return 1; }
+  if [ "$mdf_ledger_state" = present ]; then
+    mdf_out=$(admin_run -v "$mdf_backup:/backup:ro" -v "$mdf_ledger:/ledger:ro" admin mdf restore --from /backup --check \
+        --ledger /ledger) \
+      || { echo "restore: the backup is refused (above): nothing was written, no volume was made" >&2; return 1; }
+  else
+    mdf_out=$(admin_run -v "$mdf_backup:/backup:ro" admin mdf restore --from /backup --check) \
+      || { echo "restore: the backup is refused (above): nothing was written, no volume was made" >&2; return 1; }
+  fi
   mdf_rid=$(kv restore); mdf_rconfirm=$(kv confirm); mdf_rarchive=$(kv archive); mdf_rdaemon=$(kv origin_daemon)
   mdf_rcontext=$(kv origin_context | LC_ALL=C tr -cd 'A-Za-z0-9_.:/@+-'); mdf_rcreated=$(kv created)
   restore_id_valid "$mdf_rid" && [ "$mdf_rconfirm" = "$(restore_confirm "$mdf_rid")" ] \
     || { echo "restore: the check of the backup gave no identifier of a restore: stopped" >&2; return 1; }
+  mdf_rlfiles=$(kv ledger_files); mdf_rlfp=$(kv ledger_fingerprint)
+  case "$mdf_rlfiles" in ""|*[!0-9]*) echo "restore: the check of the backup gave no count of its spend ledgers: stopped" >&2; return 1 ;; esac
+  printf '%s\n' "$mdf_rlfp" | grep -Eqx '[0-9a-f]{64}' \
+    || { echo "restore: the check of the backup gave no fingerprint of its spend ledgers: stopped" >&2; return 1; }
+  if [ "$mdf_ledger_state" = present ]; then
+    case "$(kv ledger)" in
+      same|extends)
+        echo "restore: the ledger folder $mdf_ledger holds the $mdf_rlfiles spend-ledger files of the backup ($(kv ledger)):" \
+          "it stays as it is" ;;
+      differs)
+        echo "restore: the ledger folder $mdf_ledger does not hold the spend ledgers of the backup: stopped, nothing was" \
+          "written, no volume was looked at. The paths that differ:" >&2
+        printf '%s\n' "$mdf_out" | sed -n 's/^ledger_differs=/  state\//p' >&2
+        echo "  A folder that belongs to another archive: name in .env the folder of this one; the folder of this archive" \
+          "that went back in time (a receipt of a volume newer than the backup): look at it before you restore" >&2
+        return 1 ;;
+      *) echo "restore: the check of the backup gave no comparison with the ledger folder: stopped" >&2; return 1 ;;
+    esac
+  else
+    ledger_staging_own restore "$mdf_rid" || return 1
+  fi
   daemon_id_valid "$mdf_rdaemon" || mdf_rdaemon=unknown
   printf '%s\n' "$mdf_rcreated" | grep -Eqx '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z' || mdf_rcreated=unknown
   daemon_receipt restore "$mdf_rid" || return 1
@@ -669,6 +774,21 @@ restore_run() {
   mdf_out=$(admin_run -v "$mdf_backup:/backup:ro" admin-archive mdf restore --from /backup --restore-id "$mdf_rid" \
       --found-empty data,state) || { echo "restore: stopped (above)." >&2; mdf_restoring=$mdf_rid; receipt_unfinished; return 1; }
   printf '%s\n' "$mdf_out"
+  admin_run admin-mounts \
+    || { echo "restore: the mount points of the ledger folder cannot be made in the state volume (above)" >&2; mdf_restoring=$mdf_rid; receipt_unfinished; return 1; }
+  if [ "$mdf_ledger_state" = absent ]; then
+    ledger_begin restore "$mdf_rid" || { mdf_restoring=$mdf_rid; receipt_unfinished; return 1; }
+    mdf_out=$(admin_run -v "$mdf_backup:/backup:ro" -v "$mdf_staging:/ledger" admin mdf restore --from /backup \
+        --ledger-into /ledger --restore-id "$mdf_rid") \
+      || { echo "restore: the spend ledgers of the backup were not written (above): nothing was published" >&2; mdf_restoring=$mdf_rid; receipt_unfinished; return 1; }
+    if [ "$(kv files)" != "$mdf_rlfiles" ] || [ "$(kv fingerprint)" != "$mdf_rlfp" ]; then
+      echo "restore: the spend ledgers written aside ($(kv files) files, fingerprint $(kv fingerprint)) are not those of" \
+        "the backup ($mdf_rlfiles files, $mdf_rlfp): stopped, nothing was published" >&2
+      mdf_restoring=$mdf_rid; receipt_unfinished; return 1
+    fi
+    ledger_publish "$mdf_rlfp" || { mdf_restoring=$mdf_rid; receipt_unfinished; return 1; }
+    echo "ledger: $mdf_ledger, made from the backup (made=restored, $mdf_rlfiles files, fingerprint $mdf_rlfp)"
+  fi
   daemon_receipt restore-end "$mdf_rid" || return 1
   echo "restore: done; the receipt names the Docker daemon $mdf_id (context $mdf_context): make up starts the product"
 }
@@ -743,6 +863,554 @@ clean_archive_run() {
   docker volume rm "${COMPOSE_PROJECT_NAME}_mdf-data" > /dev/null \
     || { echo "clean-archive: the volume ${COMPOSE_PROJECT_NAME}_mdf-data cannot be removed (above)" >&2; return 1; }
   echo "clean-archive: removed the volume ${COMPOSE_PROJECT_NAME}_mdf-data"
+}
+
+# --- the spend ledgers with a cap, in a folder of the host (MFL067 B, INF176) --------------------------------------
+# The folder MDF_COMPOSE_LEDGER_DIR (R) holds gpu-ledger/ and bench/runs/, bind-mounted on /state/gpu-ledger and
+# /state/bench/runs of `worker` and `cli` (compose.yaml, create_host_path: false): the backup of the home takes them
+# while the product runs. Three commands make it, each aside in a sibling .<name>.<kind>-partial of R published by
+# one rename, its receipt written last: `make up LEDGER=new` (new), `make ledger-move` (move: from the state volume of
+# before) and `make restore BACKUP=... LEDGER=new` (restore). Nothing here corrects a folder: every check stops on the
+# first wrong path and says how to set it right. The table of the commands is App. A of the plan of MFL067 B.
+
+ledger_staging() {   # ROOT KIND: the sibling of an operation of KIND (move, restore, new) on ROOT
+  printf '%s/.%s.%s-partial\n' "$(dirname -- "$1")" "$(basename -- "$1")" "$2"
+}
+
+ledger_command() {   # KIND: the command that completes an operation of KIND
+  case "$1" in
+    move) echo "make ledger-move" ;;
+    restore) echo "make restore BACKUP=<the same backup> LEDGER=new" ;;
+    *) echo "make up LEDGER=new" ;;
+  esac
+}
+
+ledger_field() {   # FILE NAME: the value of the one line NAME=... of FILE; empty when there is not exactly one
+  awk -v k="$2" 'index($0, k "=") == 1 { n++; v = substr($0, length(k) + 2) } END { if (n == 1) print v }' "$1" 2> /dev/null
+}
+
+ledger_first() {   # FIND-ARGUMENTS: mdf_lx, the first path `find` prints; true when there is one
+  mdf_lx=$(find "$@" -print 2> /dev/null | head -n 1)
+  [ -n "$mdf_lx" ]
+}
+
+ledger_path_check() {
+  # PATH (E8, E10, Q7): only readings, also on a path that is not there. The string; the first ancestor that exists
+  # is a folder reached without a link; no ancestor is in a git work tree; every ancestor is of root or of the user
+  # and not writable by group or others, save a folder of root with the sticky bit (/tmp); the folder, and the
+  # siblings of its operations, never inside the folder of the backups, nor that folder inside them
+  mdf_lp=$1
+  ledger_string_check "$mdf_lp" || return 1
+  mdf_la=$(dirname -- "$mdf_lp")
+  while [ ! -e "$mdf_la" ] && [ ! -L "$mdf_la" ]; do mdf_la=$(dirname -- "$mdf_la"); done
+  if [ "$(cd -P -- "$mdf_la" 2> /dev/null && pwd -P)" != "$mdf_la" ]; then
+    echo "the ledger folder $mdf_lp: $mdf_la is a link or not a folder; the path of the ledgers has no link in it" >&2
+    return 1
+  fi
+  mdf_ld=$mdf_la
+  while :; do
+    if [ -e "$mdf_ld/.git" ] || [ -L "$mdf_ld/.git" ]; then
+      echo "the ledger folder $mdf_lp is inside the git work tree $mdf_ld: put it outside every checkout (a git clean" \
+        "or the removal of a worktree would take it)" >&2
+      return 1
+    fi
+    [ "$mdf_ld" != / ] || break
+    mdf_ld=$(dirname -- "$mdf_ld")
+  done
+  mdf_ld=$mdf_la
+  while :; do
+    # yours ([ -O ], of the process, as folder_of_user) or of root
+    if [ ! -O "$mdf_ld" ] && [ -z "$(find "$mdf_ld" -prune -user 0 -print)" ]; then
+      echo "the ledger folder $mdf_lp: $mdf_ld belongs to another user (the folders above the ledgers are of root or yours)" >&2
+      return 1
+    fi
+    if [ -n "$(find "$mdf_ld" -prune \( -perm -020 -o -perm -002 \) -print)" ] \
+        && [ -z "$(find "$mdf_ld" -prune -user 0 -perm -1000 -print)" ]; then
+      echo "the ledger folder $mdf_lp: $mdf_ld is writable by group or others: chmod go-w '$mdf_ld' (a folder of root" \
+        "with the sticky bit, as /tmp, is fine)" >&2
+      return 1
+    fi
+    [ "$mdf_ld" != / ] || break
+    mdf_ld=$(dirname -- "$mdf_ld")
+  done
+  mdf_lb=${MDF_COMPOSE_BACKUP_DIR:-}
+  [ -n "$mdf_lb" ] || return 0
+  # the folder of the backups resolved as far as it exists (make backup makes the rest): a link above it is followed
+  mdf_lbr=$mdf_lb; mdf_lbt=
+  while [ ! -d "$mdf_lbr" ] && [ "$mdf_lbr" != / ]; do
+    mdf_lbt=/$(basename -- "$mdf_lbr")$mdf_lbt; mdf_lbr=$(dirname -- "$mdf_lbr")
+  done
+  mdf_lbr=$(cd -P -- "$mdf_lbr" 2> /dev/null && pwd -P) || mdf_lbr=$mdf_lb mdf_lbt=
+  [ "$mdf_lbr" != / ] || mdf_lbr=
+  mdf_lbr=$mdf_lbr$mdf_lbt
+  for mdf_lx in "$mdf_lp" "$(ledger_staging "$mdf_lp" move)" "$(ledger_staging "$mdf_lp" restore)" \
+      "$(ledger_staging "$mdf_lp" new)"; do
+    for mdf_lby in "$mdf_lb" "$mdf_lbr"; do
+      case "$mdf_lby/" in "$mdf_lx"/*)
+        echo "the folder of the backups $mdf_lb is inside the ledger folder or a sibling of its operations ($mdf_lx):" \
+          "keep them apart (MDF_COMPOSE_BACKUP_DIR, MDF_COMPOSE_LEDGER_DIR)" >&2; return 1 ;;
+      esac
+      case "$mdf_lx/" in "$mdf_lby"/*)
+        echo "the ledger folder or a sibling of its operations ($mdf_lx) is inside the folder of the backups $mdf_lb:" \
+          "keep them apart (MDF_COMPOSE_BACKUP_DIR, MDF_COMPOSE_LEDGER_DIR)" >&2; return 1 ;;
+      esac
+    done
+  done
+}
+
+ledger_tree_check() {
+  # ROOT [KIND] (E2, Q1): 0 a valid ledger folder, 3 absent, 1 stop with the reason. A sibling of an operation stops,
+  # with the command that completes it, save the one of KIND, left to its command. In the folder: nothing but folders
+  # and regular files of the user; at its root only gpu-ledger/, bench/, receipt, moved-from-volume.sha256 (a move)
+  # and cleaning (a cleaning of the volume begun, Q1; cleaning.tmp before it); bench/ holds runs/ alone; the folder,
+  # gpu-ledger, bench and bench/runs exactly 0700; in gpu-ledger folders 0700 and files 0600; under bench/runs nothing
+  # writable by group or others and its spend.jsonl* 0600; the files of the root 0600; the receipt with made= and a
+  # fingerprint= of 64 hex digits, and the manifest with made=moved
+  mdf_lr=$1
+  for mdf_lk in move restore new; do
+    [ "$mdf_lk" != "${2:-}" ] || continue
+    mdf_ls=$(ledger_staging "$mdf_lr" "$mdf_lk")
+    if [ -e "$mdf_ls" ] || [ -L "$mdf_ls" ]; then
+      echo "$mdf_ls: an operation on the ledger folder was interrupted; complete it with $(ledger_command "$mdf_lk")" \
+        "(with the product stopped)" >&2
+      return 1
+    fi
+  done
+  if [ ! -e "$mdf_lr" ] && [ ! -L "$mdf_lr" ]; then return 3; fi
+  if [ -L "$mdf_lr" ] || [ ! -d "$mdf_lr" ]; then echo "the ledger folder $mdf_lr is not a folder (a link or a file)" >&2; return 1; fi
+  # every entry yours: [ -O ], of the process (as folder_of_user), on the names find gives as arguments
+  mdf_lx=$(find "$mdf_lr" -exec sh -c 'for f in "$@"; do [ -O "$f" ] || { printf "%s\n" "$f"; exit 0; }; done' sh {} + 2> /dev/null \
+    | head -n 1)
+  if [ -n "$mdf_lx" ]; then echo "$mdf_lx belongs to another user: stopped, look at it" >&2; return 1; fi
+  if ledger_first "$mdf_lr" ! -type d ! -type f; then
+    echo "$mdf_lx is a link or a special file: a ledger folder holds folders and files alone; stopped, look at it" >&2; return 1
+  fi
+  if ledger_first "$mdf_lr" -mindepth 1 -maxdepth 1 ! -name gpu-ledger ! -name bench ! -name receipt \
+      ! -name moved-from-volume.sha256 ! -name cleaning ! -name cleaning.tmp; then
+    echo "$mdf_lx is not an entry of a ledger folder (gpu-ledger, bench, receipt): stopped, look at it" >&2; return 1
+  fi
+  for mdf_ld in "$mdf_lr" "$mdf_lr/gpu-ledger" "$mdf_lr/bench" "$mdf_lr/bench/runs"; do
+    [ -d "$mdf_ld" ] || { echo "$mdf_ld is missing: a ledger folder is made only by make (ledger-move, up LEDGER=new, restore LEDGER=new)" >&2; return 1; }
+    [ -n "$(find "$mdf_ld" -prune -perm 700 -print)" ] || { echo "$mdf_ld: its mode is not 0700 (chmod 700 '$mdf_ld')" >&2; return 1; }
+  done
+  if ledger_first "$mdf_lr/bench" -mindepth 1 -maxdepth 1 ! -name runs; then
+    echo "$mdf_lx: bench/ of the ledger folder holds runs/ alone; stopped, look at it" >&2; return 1
+  fi
+  if ledger_first "$mdf_lr" -mindepth 1 -maxdepth 1 ! -name gpu-ledger ! -name bench ! -type f; then
+    echo "$mdf_lx is not a regular file: stopped, look at it" >&2; return 1
+  fi
+  if ledger_first "$mdf_lr/gpu-ledger" -type d ! -perm 700; then
+    echo "$mdf_lx: a folder of the gpu-ledger not 0700 (chmod 700 '$mdf_lx')" >&2; return 1
+  fi
+  if ledger_first "$mdf_lr/gpu-ledger" -type f ! -perm 600; then
+    echo "$mdf_lx: a file of the gpu-ledger not 0600 (chmod 600 '$mdf_lx')" >&2; return 1
+  fi
+  if ledger_first "$mdf_lr/bench/runs" -mindepth 1 \( -perm -020 -o -perm -002 \); then
+    echo "$mdf_lx: writable by group or others under bench/runs (chmod go-w '$mdf_lx')" >&2; return 1
+  fi
+  if ledger_first "$mdf_lr/bench/runs" -type f -name 'spend.jsonl*' ! -perm 600; then
+    echo "$mdf_lx: a spend file not 0600 (chmod 600 '$mdf_lx')" >&2; return 1
+  fi
+  if ledger_first "$mdf_lr" -maxdepth 1 -type f ! -perm 600; then
+    echo "$mdf_lx: not 0600 (chmod 600 '$mdf_lx')" >&2; return 1
+  fi
+  if [ ! -f "$mdf_lr/receipt" ]; then
+    echo "$mdf_lr/receipt is missing: a ledger folder is made only by make (ledger-move, up LEDGER=new, restore LEDGER=new)" >&2
+    return 1
+  fi
+  mdf_lmade=$(ledger_field "$mdf_lr/receipt" made); mdf_lfp=$(ledger_field "$mdf_lr/receipt" fingerprint)
+  case "$mdf_lmade" in
+    moved|new|restored) ;;
+    *) echo "$mdf_lr/receipt has no valid line made=: it was not written by make; stopped, look at it" >&2; return 1 ;;
+  esac
+  if ! printf '%s\n' "$mdf_lfp" | grep -Eqx '[0-9a-f]{64}'; then
+    echo "$mdf_lr/receipt has no valid line fingerprint=: it was not written by make; stopped, look at it" >&2; return 1
+  fi
+  if [ "$mdf_lmade" = moved ] && [ ! -f "$mdf_lr/moved-from-volume.sha256" ]; then
+    echo "$mdf_lr: the manifest of the move (moved-from-volume.sha256) is missing; stopped, look at it" >&2; return 1
+  fi
+  if [ -e "$mdf_lr/cleaning" ]; then
+    if [ "$mdf_lmade" != moved ] || [ "$(ledger_field "$mdf_lr/cleaning" fingerprint)" != "$mdf_lfp" ] \
+        || [ -z "$(ledger_field "$mdf_lr/cleaning" volume)" ]; then
+      echo "$mdf_lr/cleaning is not the mark of a cleaning of the move of this folder: stopped, look at it" >&2; return 1
+    fi
+  fi
+  return 0
+}
+
+ledger_absent() {   # the ledger folder is not there, and the four ways out
+  echo "the ledger folder $mdf_ledger (MDF_COMPOSE_LEDGER_DIR) is not there: nothing was mounted. Either:" >&2
+  echo "  the value in .env is wrong: correct it;" >&2
+  echo "  the spend ledgers are still in the state volume (a checkout of before): make down, then make ledger-move;" >&2
+  echo "  a new machine or a new checkout, with no ledger yet: make up LEDGER=new;" >&2
+  echo "  or bring them from a backup: make restore BACKUP=<folder> LEDGER=new." >&2
+}
+
+ledger_check() {
+  # [MODE] (MFL067 B, after compose_environment): the ledger folder before a command. `mount` (the default, every
+  # command that mounts it): there and valid, no cleaning begun; `backup`: also absent (a checkout of before, whose
+  # ledgers are in the state volume); `move`, `new`, `restore`: the commands that make it, also absent, their own
+  # sibling left to them. Sets mdf_ledger (its path) and mdf_ledger_state (present or absent)
+  mdf_lmode=${1:-mount}; mdf_ledger=$MDF_COMPOSE_LEDGER_DIR; mdf_ledger_state=; mdf_lkind=
+  case "$mdf_lmode" in
+    mount|backup) ;;
+    move|new|restore) mdf_lkind=$mdf_lmode ;;
+    *) echo "ledger_check: the mode is mount, backup, move, new or restore" >&2; return 1 ;;
+  esac
+  ledger_path_check "$mdf_ledger" || return 1
+  mdf_lrc=0; ledger_tree_check "$mdf_ledger" "$mdf_lkind" || mdf_lrc=$?
+  case "$mdf_lrc" in
+    0) mdf_ledger_state=present ;;
+    3) mdf_ledger_state=absent
+       if [ "$mdf_lmode" = mount ]; then ledger_absent; return 1; fi
+       return 0 ;;
+    *) return 1 ;;
+  esac
+  if [ -n "$mdf_lkind" ]; then
+    mdf_ls=$(ledger_staging "$mdf_ledger" "$mdf_lkind")
+    if [ -e "$mdf_ls" ] || [ -L "$mdf_ls" ]; then
+      echo "the ledger folder $mdf_ledger is there, and $mdf_ls of an operation beside it: stopped, look at them" >&2
+      return 1
+    fi
+  fi
+  if [ -e "$mdf_ledger/cleaning" ] && [ "$mdf_lmode" != move ]; then
+    echo "the copy of the spend ledgers in the state volume was being emptied, and that stopped: complete it with" \
+      "make ledger-clean-volume CONFIRM=$(ledger_field "$mdf_ledger/receipt" fingerprint) (with the product stopped)" >&2
+    return 1
+  fi
+}
+
+# What reads the two trees in the current folder, for `sh -c`, on the host (ledger_lines) and in the container of the
+# second wall (mdf_ledger_scan): the lines of `sha256sum`, and exit 1 with the reason on stderr when a file or a folder
+# cannot be read. A tree is not there only when the system says so. Its status is checked before any pipeline, which
+# has the one of its last command alone: a ledger that cannot be read is never a ledger that is not there
+mdf_ledger_read='for t in gpu-ledger bench/runs; do
+  if [ -d "$t" ]; then find "$t" -type f -exec sha256sum -- {} + || exit 1
+  elif ! e=$(LC_ALL=C find "$t" -prune 2>&1); then
+    case "$e" in *"No such file or directory"|*"Not a directory") ;; *) printf "%s\n" "$e" >&2; exit 1 ;; esac
+  fi
+done'
+
+ledger_lines() {   # DIR: the lines of the fingerprint of DIR/gpu-ledger and DIR/bench/runs (the one formula, E3)
+  mdf_lraw=$(cd -- "$1" && sh -c "$mdf_ledger_read") || return 1
+  [ -n "$mdf_lraw" ] || return 0
+  printf '%s\n' "$mdf_lraw" | sed 's|  |  state/|' | LC_ALL=C sort -k2
+}
+
+ledger_fingerprint() {   # DIR: "<files> <fingerprint>" of the two trees of DIR; false when they cannot be read
+  mdf_lt=$(ledger_lines "$1") || { echo "the spend ledgers in $1 cannot be read (above): stopped" >&2; return 1; }
+  if [ -z "$mdf_lt" ]; then printf '0 %s\n' "$(printf '' | sha256sum | cut -d' ' -f1)"; return 0; fi
+  printf '%s %s\n' "$(printf '%s\n' "$mdf_lt" | wc -l | tr -d ' ')" "$(printf '%s\n' "$mdf_lt" | sha256sum | cut -d' ' -f1)"
+}
+
+# The fixed script of the second wall (C.3): what the state volume holds of the two ledgers, read in `admin-state`
+# (the state read-only, no network) with the tools of the image alone, never `mdf`: it runs on an image of before too
+mdf_ledger_scan='set -eu
+cd /state
+m=ok
+for t in gpu-ledger bench/runs; do if [ -L "$t" ] || [ ! -d "$t" ]; then m=missing; fi; done
+(
+'"$mdf_ledger_read"'
+) > /tmp/ledger-lines.raw || exit 1
+sed "s|  |  state/|" < /tmp/ledger-lines.raw \
+  | LC_ALL=C sort -k2 > /tmp/ledger-lines
+printf "files=%s\nfingerprint=%s\nmounts=%s\n" "$(wc -l < /tmp/ledger-lines | tr -d " ")" \
+  "$(sha256sum < /tmp/ledger-lines | cut -d" " -f1)" "$m"'
+
+ledger_scan() {
+  # the spend-ledger files of the state volume, in a container that makes no volume (the caller saw it there) and
+  # pulls no image: mdf_scan_files, mdf_scan_fp and mdf_scan_mounts (ok, or missing: a mount point is not there). A
+  # file or a folder that cannot be read stops, as a container that does not run, with the last line of the error
+  mdf_out=$(admin_run --pull never admin-state sh -c "$mdf_ledger_scan" 2>&1) || {
+    echo "the spend ledgers of the state volume ${COMPOSE_PROJECT_NAME}_mdf-state cannot be read, with the image" \
+      "${MDF_COMPOSE_ENGINE_IMAGE:-mdf-app:engine} of make up ($(printf '%s\n' "$mdf_out" | grep -v '^[[:space:]]*$' | tail -n 1 | cut -c1-200)):" \
+      "stopped, nothing was mounted" >&2
+    return 1; }
+  mdf_scan_files=$(kv files); mdf_scan_fp=$(kv fingerprint); mdf_scan_mounts=$(kv mounts)
+  case "$mdf_scan_files" in ""|*[!0-9]*) echo "the scan of the state volume gave no count of its ledger files: stopped" >&2; return 1 ;; esac
+  printf '%s\n' "$mdf_scan_fp" | grep -Eqx '[0-9a-f]{64}' \
+    || { echo "the scan of the state volume gave no fingerprint: stopped" >&2; return 1; }
+  case "$mdf_scan_mounts" in ok|missing) ;; *) echo "the scan of the state volume gave no state of its mount points: stopped" >&2; return 1 ;; esac
+}
+
+ledger_worker_bound() {   # the worker of this project runs with the two binds of the ledger folder (Q2)
+  mdf_lw=$(docker compose --env-file /dev/null ps --status running -q worker 2> /dev/null | head -n 1) || return 1
+  [ -n "$mdf_lw" ] || return 1
+  mdf_lm=$(docker inspect --format '{{range .Mounts}}{{.Destination}}={{.Source}}{{"\n"}}{{end}}' "$mdf_lw" 2> /dev/null) \
+    || return 1
+  printf '%s\n' "$mdf_lm" | grep -qxF "/state/gpu-ledger=$mdf_ledger/gpu-ledger" || return 1
+  printf '%s\n' "$mdf_lm" | grep -qxF "/state/bench/runs=$mdf_ledger/bench/runs"
+}
+
+ledger_wall() {
+  # MODE [nomounts] (E2, C.3, Q2; after ledger_check): the second wall. It stops when the state volume holds spend-
+  # ledger files the folder does not account for: the one exception is the copy moved from that volume, with the
+  # same fingerprint (said, with the command that empties it). No state volume: nothing to account for. MODE `full`
+  # (`make up`, `make restart`, `make rebuild`, `make backup`, `make ledger-*`) always reads the volume; `frequent`
+  # (`mdf ...`, `make bench`, the drivers, `make prepare`) trusts a worker that runs with the two binds of the folder.
+  # Without `nomounts`, the two mount points must be in the volume (`make up` makes them)
+  case "${1:-}" in full|frequent) ;; *) echo "ledger_wall: the mode is full or frequent" >&2; return 1 ;; esac
+  mdf_ledger=$MDF_COMPOSE_LEDGER_DIR
+  daemon_in_use || return 1
+  archive_volumes || return 1
+  case " $mdf_present " in *" state "*) ;; *) return 0 ;; esac
+  if [ "$1" = frequent ] && ledger_worker_bound; then return 0; fi
+  ledger_scan || return 1
+  if [ "$mdf_scan_files" -gt 0 ]; then
+    mdf_lmade=$(ledger_field "$mdf_ledger/receipt" made); mdf_lfrom=$(ledger_field "$mdf_ledger/receipt" from)
+    mdf_lfp=$(ledger_field "$mdf_ledger/receipt" fingerprint)
+    if [ "$mdf_lmade" = moved ] && [ "$mdf_lfrom" = "${COMPOSE_PROJECT_NAME}_mdf-state@$mdf_id" ] \
+        && [ "$mdf_lfp" = "$mdf_scan_fp" ]; then
+      echo "notice: the state volume ${COMPOSE_PROJECT_NAME}_mdf-state still holds the copy of the spend ledgers moved" \
+        "to $mdf_ledger ($mdf_scan_files files). Empty it before the product is used again, once the folder is in a" \
+        "backup of the home: make down, then make ledger-clean-volume CONFIRM=$mdf_scan_fp" >&2
+    else
+      echo "the state volume ${COMPOSE_PROJECT_NAME}_mdf-state holds $mdf_scan_files spend-ledger files (fingerprint" \
+        "$mdf_scan_fp) that the ledger folder $mdf_ledger does not account for (made=${mdf_lmade:-none}," \
+        "from=${mdf_lfrom:-none}): stopped, nothing was mounted. Move them into a folder with make ledger-move (make" \
+        "down first), or name in .env the folder this checkout moved them to" >&2
+      return 1
+    fi
+  fi
+  if [ "${2:-}" != nomounts ] && [ "$mdf_scan_mounts" != ok ]; then
+    echo "the state volume ${COMPOSE_PROJECT_NAME}_mdf-state has not the mount points of the ledger folder" \
+      "(gpu-ledger/, bench/runs/): make up makes them; stopped, nothing was mounted" >&2
+    return 1
+  fi
+}
+
+ledger_sync() {   # PATH...: fsync of each file or folder (GNU sync); without it, the sync of everything
+  sync -- "$@" 2> /dev/null || sync
+}
+
+ledger_provenance() {
+  # KIND [BACKUP-ID] (Q7): the sibling mdf_staging is one of an operation of KIND (for a restore, of that backup):
+  # its `operation`, or once that is gone its receipt; empty (or with operation.tmp alone) it is one too
+  if [ -L "$mdf_staging" ] || [ ! -d "$mdf_staging" ] || [ ! -O "$mdf_staging" ]; then
+    echo "$mdf_staging is not a folder of yours: stopped, look at it" >&2; return 1
+  fi
+  if [ -f "$mdf_staging/operation" ]; then
+    mdf_lop=$(ledger_field "$mdf_staging/operation" kind); mdf_lob=$(ledger_field "$mdf_staging/operation" backup)
+  elif [ -f "$mdf_staging/receipt" ]; then
+    case "$(ledger_field "$mdf_staging/receipt" made)" in
+      moved) mdf_lop=move ;; new) mdf_lop=new ;; restored) mdf_lop=restore ;; *) mdf_lop= ;;
+    esac
+    mdf_lob=$(ledger_field "$mdf_staging/receipt" from)
+  elif ledger_first "$mdf_staging" -mindepth 1 -maxdepth 1 ! -name operation.tmp; then
+    echo "$mdf_staging holds files that no operation of make wrote (no operation, no receipt): stopped, look at it;" \
+      "make never empties it" >&2
+    return 1
+  else
+    return 0
+  fi
+  if [ "$mdf_lop" != "$1" ] || { [ "$1" = restore ] && [ "$mdf_lob" != "$2" ]; }; then
+    if [ "$1" = restore ] && [ "$mdf_lop" = restore ]; then
+      echo "$mdf_staging is the restore of the backup ${mdf_lob%%:*}, not of this one: complete that one first" \
+        "(make restore BACKUP=<that folder> LEDGER=new), or look at it" >&2
+    else
+      echo "$mdf_staging is not the folder of an operation $1 (it says ${mdf_lop:-nothing}): stopped, look at it" >&2
+    fi
+    return 1
+  fi
+}
+
+ledger_staging_own() {
+  # KIND [BACKUP-ID]: before an operation of KIND writes anything: no sibling of another operation, the folder not
+  # there, and a sibling of KIND that is there one of this operation (Q7). Sets mdf_staging
+  for mdf_lk in move restore new; do
+    [ "$mdf_lk" != "$1" ] || continue
+    mdf_ls=$(ledger_staging "$mdf_ledger" "$mdf_lk")
+    if [ -e "$mdf_ls" ] || [ -L "$mdf_ls" ]; then
+      echo "$mdf_ls: another operation on the ledger folder was interrupted; complete it with $(ledger_command "$mdf_lk")" >&2
+      return 1
+    fi
+  done
+  if [ -e "$mdf_ledger" ] || [ -L "$mdf_ledger" ]; then echo "the ledger folder $mdf_ledger is there already: stopped" >&2; return 1; fi
+  mdf_staging=$(ledger_staging "$mdf_ledger" "$1")
+  if [ -e "$mdf_staging" ] || [ -L "$mdf_staging" ]; then ledger_provenance "$1" "${2:-}" || return 1; fi
+}
+
+ledger_begin() {
+  # KIND [BACKUP-ID] (C.4, steps 1-3): its sibling made (umask 077), or its own one kept for a resume (its container
+  # empties it; for `new` the few entries it can hold go here); then `operation`, whose kind and backup a resume reads,
+  # on the disk before anything is copied beside it
+  ledger_staging_own "$1" "${2:-}" || return 1
+  if [ -e "$mdf_staging" ]; then
+    echo "ledger: $mdf_staging, of an operation interrupted, is emptied and made again"
+    if [ "$1" = new ]; then
+      rm -f -- "${mdf_staging:?}/receipt" "${mdf_staging:?}/receipt.tmp" "${mdf_staging:?}/operation.tmp" || return 1
+      for mdf_ld in bench/runs bench gpu-ledger; do
+        if [ -d "${mdf_staging:?}/$mdf_ld" ] && [ ! -L "${mdf_staging:?}/$mdf_ld" ]; then
+          rmdir -- "${mdf_staging:?}/${mdf_ld:?}" 2> /dev/null \
+            || { echo "$mdf_staging/$mdf_ld is not empty: stopped, look at it" >&2; return 1; }
+        fi
+      done
+      if ledger_first "$mdf_staging" -mindepth 1 -maxdepth 1 ! -name operation; then
+        echo "$mdf_lx: not an entry of a new ledger folder: stopped, look at it" >&2; return 1
+      fi
+    fi
+  else
+    (umask 077 && mkdir -- "$mdf_staging") || { echo "the folder $mdf_staging cannot be made: stopped" >&2; return 1; }
+  fi
+  if [ ! -f "$mdf_staging/operation" ]; then
+    (umask 077 && { printf 'kind=%s\n' "$1"; if [ -n "${2:-}" ]; then printf 'backup=%s\n' "$2"; fi; } \
+        > "$mdf_staging/operation.tmp") && ledger_sync "$mdf_staging/operation.tmp" \
+      && mv -f -- "$mdf_staging/operation.tmp" "$mdf_staging/operation" && ledger_sync "$mdf_staging" \
+      || { echo "$mdf_staging/operation cannot be written: stopped" >&2; return 1; }
+  fi
+}
+
+ledger_receipt_write() {   # DIR MADE FROM: the receipt of DIR, written whole and synced, last
+  mdf_lff=$(ledger_fingerprint "$1") || return 1
+  set -- "$1" "$2" "$3" $mdf_lff
+  (umask 077 && printf 'made=%s\nat=%s\nfrom=%s\nfiles=%s\nfingerprint=%s\n' "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      "$3" "$4" "$5" > "$1/receipt.tmp") && chmod 600 -- "$1/receipt.tmp" && ledger_sync "$1/receipt.tmp" \
+    && mv -f -- "$1/receipt.tmp" "$1/receipt" && ledger_sync "$1" \
+    || { echo "the receipt of $1 cannot be written: stopped" >&2; return 1; }
+}
+
+ledger_publish() {
+  # FINGERPRINT (C.4, steps 5-8, Q6): the sibling checked as the folder it becomes and its fingerprint the one of the
+  # operation, its files and folders synced; then one rename, the sync of the parent and the check of the folder
+  rm -f -- "${mdf_staging:?}/operation" "${mdf_staging:?}/operation.tmp" || return 1
+  ledger_tree_check "$mdf_staging" \
+    || { echo "the ledger folder made aside ($mdf_staging) does not pass the checks (above): it stays there" >&2; return 1; }
+  mdf_lff=$(ledger_fingerprint "$mdf_staging") \
+    || { echo "the ledger folder made aside ($mdf_staging) is not published: it stays there" >&2; return 1; }
+  set -- "$1" $mdf_lff
+  if [ "$3" != "$1" ] || [ "$(ledger_field "$mdf_staging/receipt" fingerprint)" != "$1" ]; then
+    echo "the ledger folder made aside ($mdf_staging) has the fingerprint $3, not $1: stopped, it stays there" >&2; return 1
+  fi
+  ledger_sync "$mdf_staging" "$mdf_staging/gpu-ledger" "$mdf_staging/bench" "$mdf_staging/bench/runs" \
+    "$mdf_staging/receipt"
+  if [ -e "$mdf_ledger" ] || [ -L "$mdf_ledger" ]; then
+    echo "the ledger folder $mdf_ledger appeared meanwhile: stopped, look at it (the folder made aside stays in" \
+      "$mdf_staging)" >&2
+    return 1
+  fi
+  mv -- "$mdf_staging" "$mdf_ledger" || { echo "$mdf_staging cannot be renamed to $mdf_ledger: stopped" >&2; return 1; }
+  ledger_sync "$(dirname -- "$mdf_ledger")"
+  ledger_tree_check "$mdf_ledger"
+}
+
+ledger_new_run() {
+  # `make up LEDGER=new`, the folder absent (after admin-mounts): a new empty ledger folder, only when the state
+  # volume holds no spend ledger (otherwise the caps would start again from zero beside it)
+  ledger_scan || return 1
+  if [ "$mdf_scan_files" -gt 0 ]; then
+    echo "up: LEDGER=new, and the state volume ${COMPOSE_PROJECT_NAME}_mdf-state holds $mdf_scan_files spend-ledger" \
+      "files: a new folder would leave them behind, and the caps would start again from zero. Move them: make down," \
+      "then make ledger-move" >&2
+    return 1
+  fi
+  ledger_begin new || return 1
+  (umask 077 && mkdir -p -- "$mdf_staging/gpu-ledger" "$mdf_staging/bench/runs") \
+    || { echo "the trees of $mdf_staging cannot be made: stopped" >&2; return 1; }
+  ledger_receipt_write "$mdf_staging" new none || return 1
+  ledger_publish "$(printf '' | sha256sum | cut -d' ' -f1)" || return 1
+  echo "ledger: $mdf_ledger, new and empty (made=new)"
+}
+
+ledger_move_run() {
+  # [BUILDER] (`make ledger-move`, C.4, App. B): the spend ledgers of the state volume of before into the folder, with
+  # the product stopped: the copy aside in `admin-state` (the state read-only), its fingerprint checked against the
+  # volume before and after, then one rename. The volume keeps its copy until make ledger-clean-volume (decision 2c)
+  daemon_receipt check || return 1
+  product_stopped ledger-move || return 1
+  ledger_check move || return 1
+  mdf_llabel=${COMPOSE_PROJECT_NAME}_mdf-state@$mdf_id
+  if [ "$mdf_ledger_state" = present ]; then
+    mdf_lmade=$(ledger_field "$mdf_ledger/receipt" made); mdf_lfrom=$(ledger_field "$mdf_ledger/receipt" from)
+    if [ "$mdf_lmade" = moved ] && [ "$mdf_lfrom" = "$mdf_llabel" ]; then
+      echo "ledger-move: already moved from $mdf_llabel to $mdf_ledger: fingerprint $(ledger_field "$mdf_ledger/receipt" fingerprint)"
+      return 0
+    fi
+    echo "ledger-move: the ledger folder $mdf_ledger is there already (made=$mdf_lmade, from=${mdf_lfrom:-none}): it is" \
+      "never written over; stopped" >&2
+    return 1
+  fi
+  engine_image "${1:-}" || return 1
+  ledger_scan || return 1
+  if [ "$mdf_scan_files" -eq 0 ]; then
+    echo "ledger-move: the state volume ${COMPOSE_PROJECT_NAME}_mdf-state holds no spend ledger: there is nothing to" \
+      "move; make up LEDGER=new makes an empty folder" >&2
+    return 1
+  fi
+  mdf_lvol=$mdf_scan_fp
+  ledger_begin move || return 1
+  mdf_out=$(admin_run -v "$mdf_staging:/ledger" admin-state mdf ledger move --into /ledger --from "$mdf_llabel") \
+    || { echo "ledger-move: stopped (above); nothing was published: make ledger-move again resumes it" >&2; return 1; }
+  [ "$(kv fingerprint)" = "$mdf_lvol" ] \
+    || { echo "ledger-move: the copy has the fingerprint $(kv fingerprint), the volume $mdf_lvol: stopped" >&2; return 1; }
+  ledger_publish "$mdf_lvol" || return 1
+  mdf_lff=$(ledger_fingerprint "$mdf_ledger") || {
+    echo "ledger-move: the ledger folder $mdf_ledger was published and cannot be read again (above): look at its disk" \
+      "before you use it; the state volume keeps its copy (fingerprint $mdf_lvol)" >&2; return 1; }
+  set -- $mdf_lff
+  echo "moved: volume $mdf_lvol folder $2 ($1 files, $mdf_ledger)"
+  echo "ledger-move: the state volume keeps its copy. Before make up, once the folder is in a backup of the home: make ledger-clean-volume CONFIRM=$mdf_lvol"
+}
+
+ledger_clean_volume_run() {
+  # CONFIRM [BUILDER] (`make ledger-clean-volume`, C.4, Q1): the copy left in the state volume by make ledger-move,
+  # emptied, with the product stopped, only when CONFIRM is the fingerprint of the move, the volume still holds that
+  # copy and the folder every file of it. Before the first removal the mark `cleaning` goes into the folder, synced;
+  # with it every other command stops, and the same command resumes: what is left in the volume must be a part of the
+  # manifest. The mark goes last
+  mdf_lconfirm=${1:-}
+  daemon_receipt check || return 1
+  product_stopped ledger-clean-volume || return 1
+  mdf_ledger=$MDF_COMPOSE_LEDGER_DIR
+  ledger_path_check "$mdf_ledger" || return 1
+  mdf_lrc=0; ledger_tree_check "$mdf_ledger" || mdf_lrc=$?
+  case "$mdf_lrc" in
+    0) ;;
+    3) echo "ledger-clean-volume: the ledger folder $mdf_ledger is not there: the copy in the state volume is the only" \
+         "one; stopped" >&2; return 1 ;;
+    *) return 1 ;;
+  esac
+  mdf_llabel=${COMPOSE_PROJECT_NAME}_mdf-state@$mdf_id
+  mdf_lmade=$(ledger_field "$mdf_ledger/receipt" made); mdf_lfrom=$(ledger_field "$mdf_ledger/receipt" from)
+  mdf_lfp=$(ledger_field "$mdf_ledger/receipt" fingerprint)
+  if [ "$mdf_lmade" != moved ] || [ "$mdf_lfrom" != "$mdf_llabel" ]; then
+    echo "ledger-clean-volume: the ledger folder $mdf_ledger was not moved from the state volume of this checkout on" \
+      "this daemon ($mdf_llabel; it says made=$mdf_lmade, from=${mdf_lfrom:-none}): nothing to empty" >&2
+    return 1
+  fi
+  if [ "$mdf_lconfirm" != "$mdf_lfp" ]; then
+    echo "ledger-clean-volume: this empties gpu-ledger/ and bench/runs/ of the state volume ${COMPOSE_PROJECT_NAME}_mdf-state," \
+      "the copy make ledger-move left there; the folder $mdf_ledger keeps the ledgers. Do it once the folder is in a" \
+      "backup of the home." >&2
+    echo "                     To confirm: make ledger-clean-volume CONFIRM=$mdf_lfp" >&2
+    return 1
+  fi
+  engine_image "${2:-}" || return 1
+  if [ ! -e "$mdf_ledger/cleaning" ]; then
+    mdf_out=$(admin_run -v "$mdf_ledger:/ledger:ro" admin-state mdf ledger clean --ledger /ledger --confirm "$mdf_lfp" \
+        --from "$mdf_llabel" --check) \
+      || { echo "ledger-clean-volume: stopped (above): nothing was removed" >&2; return 1; }
+    rm -f -- "${mdf_ledger:?}/cleaning.tmp" || return 1
+    (umask 077 && { printf 'fingerprint=%s\nvolume=%s\nat=%s\n' "$mdf_lfp" "$mdf_llabel" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                    printf '%s\n' "$mdf_out" | grep -E '^spend=[0-9]+ state/' || :; } > "$mdf_ledger/cleaning.tmp") \
+      && ledger_sync "$mdf_ledger/cleaning.tmp" && mv -f -- "$mdf_ledger/cleaning.tmp" "$mdf_ledger/cleaning" \
+      && ledger_sync "$mdf_ledger" \
+      || { echo "ledger-clean-volume: the mark of the cleaning cannot be written in $mdf_ledger: nothing was removed" >&2; return 1; }
+  else
+    echo "ledger-clean-volume: a cleaning of ${COMPOSE_PROJECT_NAME}_mdf-state was interrupted: it is resumed"
+  fi
+  mdf_out=$(admin_run -v "$mdf_ledger:/ledger:ro" admin-archive mdf ledger clean --ledger /ledger --confirm "$mdf_lfp" \
+      --from "$mdf_llabel") \
+    || { echo "ledger-clean-volume: stopped (above); make ledger-clean-volume CONFIRM=$mdf_lfp resumes it" >&2; return 1; }
+  mdf_lemptied=$(kv emptied)
+  ledger_scan || return 1
+  if [ "$mdf_scan_files" -ne 0 ]; then
+    echo "ledger-clean-volume: the state volume still holds $mdf_scan_files spend-ledger files: stopped, the mark stays" >&2
+    return 1
+  fi
+  rm -f -- "${mdf_ledger:?}/cleaning" && ledger_sync "$mdf_ledger" \
+    || { echo "ledger-clean-volume: the mark $mdf_ledger/cleaning cannot be removed: remove it by hand" >&2; return 1; }
+  echo "volume emptied: gpu-ledger/ and bench/runs/ of ${COMPOSE_PROJECT_NAME}_mdf-state are empty mount points;" \
+    "config/ and bench/cache stay (${mdf_lemptied:-0} files removed)"
 }
 
 config_put() {

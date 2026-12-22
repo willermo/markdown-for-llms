@@ -13,11 +13,16 @@
 #      changes a mode (`make up` does): a file with another mode is mounted, and the CLI answers with the closed
 #      code of the route that needs a key;
 #   3. `mdf backup` and `mdf restore FOLDER` (MFL053) are the commands of the host `make backup` and `make restore`
-#      (scripts/env-preflight.sh), with the product stopped: their lines are those of `make`, not JSON. Every other
+#      (scripts/env-preflight.sh), with the product stopped: their lines are those of `make`, not JSON (a restore
+#      that has to make the ledger folder is `make restore BACKUP=... LEDGER=new`). `mdf ledger` is refused: the move
+#      and the cleaning of the spend ledgers are `make ledger-move` and `make ledger-clean-volume`. Every other
 #      command checks that the Docker daemon in use is the one the receipt of the checkout names (.docker-daemon),
 #      with the two volumes of the archive and of the state there: on another one every command stops, `--help` and
 #      the administrative ones included, with `isolation_unavailable`, exit 1 and the ways out. So does a daemon in
-#      use that cannot be read or used; a setting of the checkout that is not valid gives `invalid_setting`;
+#      use that cannot be read or used; a setting of the checkout that is not valid gives `invalid_setting`. Then
+#      the ledger folder (MDF_COMPOSE_LEDGER_DIR, MFL067 B) and the second wall, the state volume without spend
+#      ledgers the folder does not account for (trusted without a container when the worker runs with the binds of
+#      the folder): a stop gives `invalid_setting`, exit 1, with the reason;
 #   4. checks that the launcher of the product runs: the engine starts its children only through it. Without it
 #      the answer is `isolation_unavailable` and exit 1: nothing is started for you, and nothing runs on the host.
 #      Three commands are the exception: `mdf configure` and `mdf downgrade-storage` change the archive itself
@@ -100,6 +105,8 @@ if [ "$mdf_status" != 0 ]; then
 fi
 # MFL053: a backup and a restore are the commands of the host, with their checks (the receipt, the product stopped)
 case "${1:-}" in
+  ledger|ledger-move|ledger-clean-volume)
+    fail invalid_setting 2 "the spend ledgers are moved and cleaned by make, with the product stopped: make ledger-move, make ledger-clean-volume CONFIRM=<the fingerprint of the move>" ;;
   backup)
     [ "$#" -eq 1 ] || fail invalid_setting 2 "mdf backup takes no argument: MDF_COMPOSE_BACKUP_DIR names the folder"
     backup_run || exit 1
@@ -107,7 +114,7 @@ case "${1:-}" in
   restore)
     [ "$#" -eq 2 ] && [ -n "$2" ] || fail invalid_setting 2 "mdf restore FOLDER: the folder of a backup"
     case "$2" in /*) mdf_backup=$2 ;; *) mdf_backup=$here/$2 ;; esac
-    restore_run "$mdf_backup" || exit 1
+    restore_run "$mdf_backup" "" "" || exit 1
     exit 0 ;;
 esac
 # the daemon of the archive: its reason on the one JSON line (E-6); a receipt written again is said
@@ -115,6 +122,12 @@ if mdf_reason=$(daemon_receipt check 2>&1); then
   [ -z "$mdf_reason" ] || printf '%s\n' "$mdf_reason" >&2
 else
   fail isolation_unavailable 1 "$(one_line "$mdf_reason")"
+fi
+# MFL067 B: the ledger folder the `cli` service mounts, and the second wall (ledger_wall frequent, decision (a))
+if mdf_reason=$(ledger_check 2>&1 && ledger_wall frequent 2>&1); then
+  [ -z "$mdf_reason" ] || printf '%s\n' "$mdf_reason" >&2
+else
+  fail invalid_setting 1 "$(one_line "$mdf_reason")"
 fi
 # `--progress quiet`: compose says nothing of the container it creates; stdout and stderr are those of `mdf`
 compose="docker compose --progress quiet --env-file /dev/null --profile tools"

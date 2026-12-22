@@ -47,8 +47,9 @@ from .files import open_file
 ARCHIVE_COMMANDS = ("configure", "downgrade-storage")
 # MFL053: the backup, the restore and the files of config/ of the state, in the one-off containers of the profile
 # `admin` (`make backup`, `make restore`, `make backup-folders`, `make config-put`, `make config-get`): no setting is
-# read, `settings.env` included, which `make clean` removes (E5)
-ADMIN_COMMANDS = ("backup", "backup-folders", "restore", "config")
+# read, `settings.env` included, which `make clean` removes (E5). MFL067 B: `ledger`, the move and the cleaning of the
+# spend ledgers of the folder of the host (`make ledger-move`, `make ledger-clean-volume`)
+ADMIN_COMMANDS = ("backup", "backup-folders", "restore", "config", "ledger")
 NO_SETTINGS = ("The settings of the last start are not there: `mdf %s` opens the archive with them. In the product "
                "they are settings.env, written at every start and removed by `make clean`: put the env file back as "
                "it was at the last start, run `make up` and then `make down`, and run this command again. Nothing "
@@ -552,6 +553,8 @@ def main(argv=None):
         if name == "backup":
             p.add_argument("--data", default="/data", help="the archive (the archive volume, /data)")
             p.add_argument("--state", default="/state", help="the state (the state volume, /state)")
+            p.add_argument("--ledger", help="the ledger folder of the host, mounted read-only (MFL067 B); without it "
+                                            "the spend ledgers are taken from the state volume")
         else:
             p.add_argument("--from-state", required=True, help="the state folder of before, mounted read-only")
         p.add_argument("--to", required=True, help="the folder of the backups")
@@ -566,6 +569,23 @@ def main(argv=None):
     restore.add_argument("--inspect", choices=("data", "state"), help="what the volume holds, nothing written")
     restore.add_argument("--data", default="/data")
     restore.add_argument("--state", default="/state")
+    restore.add_argument("--ledger", help="with --check: the ledger folder of the host, read-only, compared with the "
+                                          "backup (ledger=same|extends|differs)")
+    restore.add_argument("--ledger-into", help="the sibling of a new ledger folder: the spend ledgers of the backup "
+                                               "written into it (`make restore BACKUP=... LEDGER=new`)")
+    # MFL067 B: the spend ledgers with a cap in the folder of the host (ledger.py)
+    ledger = sub.add_parser("ledger", help="the spend ledgers of the folder of the host: `make ledger-move`, "
+                                           "`make ledger-clean-volume`")
+    lsub = ledger.add_subparsers(dest="action", required=True)
+    lmove = lsub.add_parser("move", help="the ledgers of the state volume copied into the sibling of a new folder")
+    lmove.add_argument("--into", required=True, help="the sibling, mounted read-write")
+    lclean = lsub.add_parser("clean", help="the copy left in the state volume after the move, emptied")
+    lclean.add_argument("--ledger", required=True, help="the ledger folder, mounted read-only")
+    lclean.add_argument("--confirm", required=True, help="the fingerprint of the move")
+    lclean.add_argument("--check", action="store_true", help="the conditions alone, nothing removed")
+    for p in (lmove, lclean):
+        p.add_argument("--state", default="/state")
+        p.add_argument("--from", dest="origin", required=True, help="<project>_mdf-state@<ID of the daemon>")
     config = sub.add_parser("config", help="servers.json and the CA files of config/ of the state (`make config-put`, "
                                            "`make config-get`)")
     csub = config.add_subparsers(dest="action", required=True)
@@ -623,6 +643,9 @@ def main(argv=None):
         if args.command == "config":
             from .config_files import main as config_main
             return config_main(args)
+        if args.command == "ledger":
+            from .ledger import main as ledger_main
+            return ledger_main(args)
         from .archive_backup import main as admin_main
         return admin_main(args)
     if args.command == "settings-env":

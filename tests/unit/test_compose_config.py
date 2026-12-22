@@ -25,6 +25,10 @@ use (the user of the host on a normal daemon, `0:0` on a rootless one), read fro
 arguments of `init`), never from the process that runs the suite; `init` alone is `0:0` when the pair is not; nginx
 gets `docker/nginx/nginx.conf` read-only (`user root root;`); `init` has no environment, which could name another
 `uid_map`; the faults profile of the suite has its own user (`MDF_COMPOSE_FAULT_USER`).
+
+MFL067 B: the two trees of the ledger folder of the host (MDF_COMPOSE_LEDGER_DIR, mandatory: here a path that is never
+there, as scripts/check.sh gives it) are bound on /state/gpu-ledger and /state/bench/runs in `worker` and `cli` (so
+`bench` and `drivers`) alone, never made by Docker; `admin-mounts` makes the two mount points in the state volume.
 """
 import json
 import os
@@ -36,9 +40,12 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 KEY_NAME = re.compile(r"(_KEY|_SECRET|_TOKEN|_TOKEN_ID|_BEARER|PASSWORD)$")
-ASK = ('. scripts/env-preflight.sh && compose_environment /nonexistent/.env && '
+CHECK_LEDGER = "/nonexistent/mdf-check-ledger"     # scripts/check.sh: a check never names the real folder
+ASK = ('MDF_COMPOSE_LEDGER_DIR=%s; export MDF_COMPOSE_LEDGER_DIR; ' % CHECK_LEDGER
+       + '. scripts/env-preflight.sh && compose_environment /nonexistent/.env && '
        'docker compose --env-file /dev/null %s --profile tools config --format json')
-ASK_SERVER = ('. scripts/env-preflight.sh && compose_environment /nonexistent/.env && '
+ASK_SERVER = ('MDF_COMPOSE_LEDGER_DIR=%s; export MDF_COMPOSE_LEDGER_DIR; ' % CHECK_LEDGER
+              + '. scripts/env-preflight.sh && compose_environment /nonexistent/.env && '
               'MDF_COMPOSE_SERVER_ADDRESS=192.0.2.10 MDF_COMPOSE_SERVER_TLS=/nonexistent/tls '
               'MDF_COMPOSE_SERVER_KEY=/nonexistent/key docker compose --env-file /dev/null -p check-server %s '
               'config --format json')
@@ -225,7 +232,8 @@ class ProductComposeTests(unittest.TestCase):
         self.assertEqual(seen("config"), {"/run/mdf/env": "ro", "/run/mdf/settings": "rw", "/data": "ro"})
         self.assertEqual(self.services["config"]["command"][-1], "--write")       # `--check` only when `make status` asks
         worker = {"/data": "rw", "/state": "rw", "/run/mdf/env": "ro", "/run/mdf/settings": "ro", "/run/mdf/launcher": "ro",
-                  "/work": "rw", "/run/mdf/run": "rw", "/models": "ro", "/cpu-server": "ro"}
+                  "/work": "rw", "/run/mdf/run": "rw", "/models": "ro", "/cpu-server": "ro",
+                  "/state/gpu-ledger": "rw", "/state/bench/runs": "rw"}
         self.assertEqual(seen("worker"), worker)
         # the one-off tools prepare the weights and the CPU server: those two volumes read-write, the rest as the worker
         self.assertEqual(seen("cli"), dict(worker, **{"/models": "rw", "/cpu-server": "rw"}))
@@ -238,6 +246,21 @@ class ProductComposeTests(unittest.TestCase):
         for name, s in self.services.items():
             for v in mounts(s):
                 self.assertTrue(v.get("source"), (name, v["target"]))
+
+    def test_the_ledger_folder_of_the_host_where_the_spend_is_written(self):
+        """MFL067 B: the two binds, from MDF_COMPOSE_LEDGER_DIR, in the services that write a spend ledger alone."""
+        want = [{"type": "bind", "source": CHECK_LEDGER + "/gpu-ledger", "target": "/state/gpu-ledger",
+                 "bind": {"create_host_path": False}},
+                {"type": "bind", "source": CHECK_LEDGER + "/bench/runs", "target": "/state/bench/runs",
+                 "bind": {"create_host_path": False}}]
+        for name, s in self.services.items():
+            with self.subTest(service=name):
+                got = [v for v in mounts(s) if v["target"].startswith(("/state/", "/ledger"))
+                       or v.get("source", "").startswith(CHECK_LEDGER)]
+                self.assertEqual(got, want if name in ("worker", "cli", "bench", "drivers") else [])
+        # after the state volume: the bind lies over its mount point
+        targets = [v["target"] for v in mounts(self.services["worker"])]
+        self.assertLess(targets.index("/state"), targets.index("/state/gpu-ledger"))
 
     def test_the_private_files_of_the_credentials_are_in_memory_and_of_the_user(self):
         for name in ("worker", "cli", "bench"):
@@ -408,7 +431,7 @@ class AdminComposeTests(unittest.TestCase):
     def setUpClass(cls):
         text = (ROOT / "compose.yaml").read_text()
         cls.blocks = {}
-        for name in ("admin", "admin-data", "admin-state", "admin-archive"):
+        for name in ("admin", "admin-data", "admin-state", "admin-archive", "admin-mounts"):
             found = re.search(r"(?m)^  %s:.*\n((?:(?:    .*)?\n)+)" % re.escape(name), text)
             assert found, name
             cls.blocks[name] = found.group(1).rstrip("\n") + "\n"
@@ -431,6 +454,9 @@ class AdminComposeTests(unittest.TestCase):
         self.assertEqual(lines("admin-state"), ["<<: *admin", "volumes:", "- type: volume", "source: mdf-state",
                                                 "target: /state", "read_only: true"])
         self.assertEqual(lines("admin-archive"), ["<<: *admin", "volumes:", "- *data", "- *state"])
+        # MFL067 B: the two mount points of the ledger folder, as the pair of the services (`*admin`), private
+        self.assertEqual(lines("admin-mounts"), ["<<: *admin", 'command: ["sh", "-c", "umask 077 && mkdir -p '
+                                                 '/state/gpu-ledger /state/bench/runs"]', "volumes:", "- *state"])
         for name, block in self.blocks.items():
             for word in ("docker.sock", "env_file", "env-file", "networks", "group_add", "cap_add", "MDF_", "ports"):
                 self.assertNotIn(word, block.replace("MDF_COMPOSE_CLI_MEMORY", ""), (name, word))

@@ -239,20 +239,12 @@ def commands(provider, resource, ledger_path, arm_id=None, stopped=False):
     return gpu_commands(provider, resource, ledger_path, arm_id, stopped)
 
 
-def private_dir(path):
-    """`path` as a private folder of this user (0700), created when missing; OSError for a link, another type or
-    another owner (MFL023 B10)."""
-    path = Path(path)
-    try:
-        path.mkdir(mode=0o700)
-    except FileExistsError:
-        pass
-    info = os.lstat(path)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-        raise OSError("not a private folder: %s" % path.name)
-    if stat.S_IMODE(info.st_mode) != 0o700:
-        os.chmod(path, 0o700)
-    return path
+# MFL067 B (E1): the private folders and files of the ledger live in providers.py, which gpu/session.py also imports
+# when it runs as a script (scripts/servers/); the names stay here for the callers of before
+private_dir = providers.private_dir
+private_levels = providers.private_levels
+write_private = providers.write_private
+copy_private = providers.copy_private
 
 
 class DisarmWatch:
@@ -324,12 +316,11 @@ class Session:
 
     def save_diary(self):
         try:
-            d = Path(self.m.ledger_dir) / "worker-logs" / self.arm_id
-            d.mkdir(parents=True, exist_ok=True, mode=0o700)
+            d = private_levels(self.m.ledger_dir, "worker-logs", self.arm_id)       # E1: each level 0700
             phase, reason = self.state.snapshot()
-            (d / "session.json").write_text(json.dumps({"arm_id": self.arm_id, "gpu_preset": self.name,
-                                                        "provider": self.provider, "phase": phase, "reason": reason,
-                                                        "events": self.diary}, sort_keys=True, indent=1))
+            write_private(d / "session.json", json.dumps({"arm_id": self.arm_id, "gpu_preset": self.name,
+                                                          "provider": self.provider, "phase": phase, "reason": reason,
+                                                          "events": self.diary}, sort_keys=True, indent=1))
         except OSError:
             pass
 
@@ -574,9 +565,8 @@ class Session:
                 info.update(saved=None, secret_found=sum(n for _, n in found), scan_errors=len(errs))
                 self.note("worker-log-withheld", secret_found=info["secret_found"], scan_errors=len(errs))
                 return info
-            dest = Path(self.m.ledger_dir) / "worker-logs" / self.arm_id / "worker-log.txt"
-            dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            shutil.copyfile(src, dest)
+            dest = private_levels(self.m.ledger_dir, "worker-logs", self.arm_id) / "worker-log.txt"
+            copy_private(src, dest)                                                  # E1: 0600
             from . import worker_logs
             import hashlib
             info.update(saved=str(dest), sha256=hashlib.sha256(dest.read_bytes()).hexdigest(), gpus=worker_logs.gpus(dest))
@@ -677,7 +667,7 @@ class Manager:
                 raise Refusal(codes.GPU_VOLUME_UNVERIFIED, why)
         s = Session(self, name, preset, ep, keys, origin)
         # step 2: the ledger, read only
-        Path(self.ledger_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
+        private_dir(self.ledger_dir)                    # E1: the mount point of the ledger, checked
         try:
             with s.ledger.locked():                      # the ledger exists before the durable row (note of Sol)
                 pass
@@ -1186,7 +1176,7 @@ class Manager:
                    {"arm_id": r["arm_id"], "gpu_preset": r["gpu_preset"], "provider": r["provider"], "events": []})
             doc.setdefault("events", []).append(dict(event="worker-log-partial", t=round(self.clocks.wall(), 3),
                                                      **outcome))
-            path.write_text(json.dumps(doc, sort_keys=True, indent=1))
+            write_private(path, json.dumps(doc, sort_keys=True, indent=1))       # E1: 0600
         except (OSError, ValueError, AttributeError):
             pass
         return outcome

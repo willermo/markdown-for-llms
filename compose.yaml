@@ -35,9 +35,15 @@
 #              pinned vLLM image with the front of gpu/local_front.py on a Unix socket of mdf-run, without network.
 #              `make gpu-prepare`, `make gpu-up`; `make restart` leaves it running, `make down` stops it.
 #
-# The archive (documents, conversions, the database) and the state (the spend ledger of the rented GPUs, config/,
-# the runs of the bench) are the named volumes mdf-data and mdf-state of the project (MFL053), on the Docker daemon
-# the receipt of the checkout names (.docker-daemon): `make backup` and `make restore` move them as files.
+# The archive (documents, conversions, the database) and the state (config/, the cache of the bench) are the named
+# volumes mdf-data and mdf-state of the project (MFL053), on the Docker daemon the receipt of the checkout names
+# (.docker-daemon): `make backup` and `make restore` move them as files. The spend ledgers with a cap (MFL067 B,
+# INF176), the gpu-ledger/ of the rented GPUs and the runs of the bench, are a folder of the host instead,
+# MDF_COMPOSE_LEDGER_DIR, so that the backup of the home takes them while the product runs: its two trees are bound
+# on /state/gpu-ledger and /state/bench/runs of `worker` and `cli` (`bench`, `drivers`) alone, never created by
+# Docker (create_host_path: false; `make up LEDGER=new`, `make ledger-move` or `make restore ... LEDGER=new` make the
+# folder, and scripts/env-preflight.sh checks it before every command that mounts it). The two paths of the state
+# volume are only their mount points, made by `admin-mounts`.
 #
 # Limit of a file bound alone (`.env`): a container keeps the file it was started with. After the file is
 # replaced on the host (the atomic save of an editor, `sed -i`), the routes with a key stop until `make restart`.
@@ -77,6 +83,21 @@ x-state: &state
   target: /state
 
 x-tmp: &tmp "/tmp:rw,nosuid,nodev,size=256m,mode=1777"
+
+# MFL067 B: the two trees of the ledger folder of the host, on their paths of the state (after *state in a list)
+x-ledger-gpu: &ledger-gpu
+  type: bind
+  source: ${MDF_COMPOSE_LEDGER_DIR:?run through make}/gpu-ledger
+  target: /state/gpu-ledger
+  bind:
+    create_host_path: false
+
+x-ledger-runs: &ledger-runs
+  type: bind
+  source: ${MDF_COMPOSE_LEDGER_DIR:?run through make}/bench/runs
+  target: /state/bench/runs
+  bind:
+    create_host_path: false
 
 # What a process that converts needs: the archive, the state, the settings, the keys by name, the launcher and
 # the volumes it shares with the children (their work, the sockets of an attempt, the weights).
@@ -254,6 +275,8 @@ services:
     volumes:
       - *data
       - *state
+      - *ledger-gpu
+      - *ledger-runs
       - *env-file
       - mdf-settings:/run/mdf/settings:ro
       - mdf-launcher:/run/mdf/launcher:ro
@@ -320,6 +343,8 @@ services:
     volumes:
       - *data
       - *state
+      - *ledger-gpu
+      - *ledger-runs
       - *env-file
       - mdf-settings:/run/mdf/settings:ro
       - mdf-launcher:/run/mdf/launcher:ro
@@ -349,7 +374,14 @@ services:
   #   admin          no volume: `mdf backup-folders` (a state folder of before) and `mdf restore --check`
   #   admin-data     the archive volume, read-only: `mdf restore --inspect data`
   #   admin-state    the state volume, read-only: `mdf restore --inspect state`
-  #   admin-archive  both, read-write: `mdf backup`, the write of `mdf restore`, `mdf config put|get`
+  #   admin-archive  both, read-write: `mdf backup`, the write of `mdf restore`, `mdf config put|get`, `mdf ledger
+  #                  clean` (MFL067 B)
+  #   admin-mounts   the state volume, read-write: the two mount points of the ledger folder (MFL067 B: `make up`,
+  #                  `make restore`), made as the user of the product (`init`, with CHOWN alone, does not cross a root
+  #                  0700 of the user on the normal daemon)
+  # The ledger folder of the host, or the sibling it is made in, is given by the recipe with `-v` too: read-only to
+  # `mdf backup --ledger`, `mdf restore --check --ledger` and `mdf ledger clean`, read-write to `mdf ledger move`
+  # (in `admin-state`) and `mdf restore --ledger-into` (in `admin`)
   admin: &admin
     <<: *engine
     profiles: [admin]
@@ -383,6 +415,12 @@ services:
     <<: *admin
     volumes:
       - *data
+      - *state
+
+  admin-mounts:
+    <<: *admin
+    command: ["sh", "-c", "umask 077 && mkdir -p /state/gpu-ledger /state/bench/runs"]
+    volumes:
       - *state
 
   # --- the local GPU (profile `gpu`, MFL051 B): designed and tested with fake servers only -------------------------

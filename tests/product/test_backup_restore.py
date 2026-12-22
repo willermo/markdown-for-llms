@@ -12,6 +12,11 @@ What must hold:
   any point (F2: W1 a marker half-written, W2 the marker there, W3 the marker gone and the receipt not yet written)
   is resumed by the same backup, and refused for another one; `Storage` refuses an archive with the marker;
 - the restore identifier is `<name>:<sha256 of manifest.json>` for both kinds of backup (F1).
+
+MFL067 B: the spend ledgers (gpu-ledger/, bench/runs/) are a folder of the host. Without that folder (the backups here,
+`mdf backup` without `--ledger`) a backup takes them from the state volume, as before; a restore never writes them into
+the volume, and says how many it leaves to the ledger folder (tests/unit/test_archive_backup.py: `--ledger`,
+`--check --ledger`, `--ledger-into`).
 """
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
@@ -33,6 +38,7 @@ from markdown_for_llms.settings import Settings
 from markdown_for_llms.storage import RESTORING, Storage, StorageError
 
 DAEMON = "e4219d02-cfc1-4578-9661-66ac27948cef"
+LEDGERS3 = "; the spend ledgers: 3 files, for the ledger folder of the host"     # MFL067 B
 WHERE = {"daemon": DAEMON, "context": "rootless", "project": "mycheckout"}
 
 
@@ -260,13 +266,13 @@ class RestoreTests(Base):
         return ab.restore(self.backups / self.name, self.data, self.state, rid or self.rid, empty)
 
     def test_into_empty_volumes_then_the_archive_opens(self):
-        self.assertEqual(self.restore(), "state: 4 files verified and written; data: 5 files")
+        self.assertEqual(self.restore(), "state: 1 files verified and written; data: 5 files" + LEDGERS3)
         self.assertFalse((self.data / "restore.pending").exists())
         self.assertEqual(self.files(self.data), sorted(["archive.sqlite3", "identity.json", "sources/a.pdf",
                                                         "results/r1/document.md", "results/r1/assets/f.png"]))
-        self.assertEqual(self.files(self.state), sorted(["config/servers.json", "gpu-ledger/spend.jsonl",
-                                                         "gpu-ledger/worker-logs/a/2026-12-01T10:00:00Z.log",
-                                                         "bench/runs/r.json"]))
+        # MFL067 B: the spend ledgers of the backup are not written into the state volume
+        self.assertEqual(self.files(self.state), ["config/servers.json"])
+        self.assertFalse((self.state / "gpu-ledger").exists())
         for top in (self.data, self.state):
             for rel, mode in modes(top).items():
                 self.assertEqual(mode, 0o700 if (top / rel).is_dir() else 0o600, rel)
@@ -306,7 +312,7 @@ class RestoreTests(Base):
     def test_w1_a_marker_half_written_is_dropped_and_the_restore_starts(self):
         (self.data / ab.TEMPORARY).write_text('{"sha256": "')
         self.assertEqual(ab.inspect("data", self.data)[:2], ["entries=0", "pending=none"])
-        self.assertTrue(self.restore().endswith("verified and written; data: 5 files"))
+        self.assertTrue(self.restore().endswith("verified and written; data: 5 files" + LEDGERS3))
         self.assertFalse((self.data / ab.TEMPORARY).exists())
 
     def test_w2_a_crash_before_and_after_the_identity_is_resumed_by_the_same_backup(self):
@@ -337,7 +343,7 @@ class RestoreTests(Base):
                 self.assertIn("restore.pending names another backup", str(raised.exception))
                 shutil.rmtree(self.backups / other)
                 # the same one resumes: every file written again, verified, the marker last
-                self.assertEqual(self.restore(), "state: 4 files verified and written; data: 5 files")
+                self.assertEqual(self.restore(), "state: 1 files verified and written; data: 5 files" + LEDGERS3)
                 self.assertFalse((self.data / "restore.pending").exists())
                 Storage(self.settings).close()
                 for top in (self.data, self.state):
@@ -347,7 +353,8 @@ class RestoreTests(Base):
     def test_w3_the_marker_gone_the_receipt_not_yet_written_is_verified_only(self):
         self.restore()
         before = {rel: (self.data / rel).stat().st_mtime_ns for rel in self.files(self.data)}
-        self.assertEqual(self.restore(), "state: 4 files verified (the restore had already been written); data: 5 files")
+        self.assertEqual(self.restore(), "state: 1 files verified (the restore had already been written); data: 5 files"
+                         + LEDGERS3)
         self.assertEqual({rel: (self.data / rel).stat().st_mtime_ns for rel in self.files(self.data)}, before)
         (self.data / "sources" / "a.pdf").write_bytes(b"changed")
         with self.assertRaises(ab.BackupError):
@@ -409,12 +416,17 @@ class StateAloneTests(Base):
         self.assertEqual(ab.inspect("data", self.data)[1:],
                          ["pending=%s" % rid, "confirm=%s" % name[-8:], "found_empty=data,state", "archive=none"])
         self.assertEqual(ab.restore(self.backups / name, self.data, self.state, rid, "data,state"),
-                         "state: 4 files verified and written; data: none (a new archive at the first start)")
+                         "state: 2 files verified and written; data: none (a new archive at the first start); "
+                         "the spend ledgers: 2 files, for the ledger folder of the host")
         self.assertEqual(os.listdir(self.data), [])
         self.assertEqual(ab.inspect("data", self.data), ["entries=0", "pending=none", "confirm=none",
                                                          "found_empty=none", "archive=none"])
-        self.assertEqual(ab.inspect("state", self.state), ["entries=2"])
-        self.assertEqual((self.state / "gpu-ledger" / "spend.jsonl").read_text(), "1\n2\n3\n")
+        self.assertEqual(ab.inspect("state", self.state), ["entries=1"])
+        self.assertFalse((self.state / "gpu-ledger").exists())          # MFL067 B: they go to the ledger folder
+        into = self.base / ".ledger.restore-partial"
+        into.mkdir(mode=0o700)
+        self.assertEqual(ab.restore_ledger_into(self.backups / name, str(into), rid)[0], "files=2")
+        self.assertEqual((into / "gpu-ledger" / "spend.jsonl").read_text(), "1\n2\n3\n")
         Storage(self.settings).close()                                         # the first start creates the archive
 
     def test_a_link_in_the_folder_of_before_stops_also_when_it_would_be_left_out(self):
@@ -454,9 +466,9 @@ class CommandLineTests(Base):
         self.fresh()
         code, out, err = self.mdf("restore", "--from", str(self.backups / name), "--restore-id", values["restore"],
                                   "--found-empty", "data,state", "--data", str(self.data), "--state", str(self.state))
-        self.assertEqual((code, out, err), (0, "state: 4 files verified and written; data: 5 files\n", ""))
+        self.assertEqual((code, out, err), (0, "state: 1 files verified and written; data: 5 files%s\n" % LEDGERS3, ""))
         code, out, _ = self.mdf("restore", "--inspect", "state", "--state", str(self.state))
-        self.assertEqual((code, out), (0, "entries=3\n"))
+        self.assertEqual((code, out), (0, "entries=1\n"))           # config/; bench/ empty is a mount point (MFL067 B)
         self.assertEqual(self.mdf("restore")[0], 2)
         code, out, err = self.mdf("restore", "--from", str(self.base / "absent"), "--check")
         self.assertEqual((code, out), (1, ""))

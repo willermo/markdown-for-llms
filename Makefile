@@ -7,6 +7,8 @@
 # The product: `cp .env.example .env`, edit it, `make up`. The archive and the state are the named volumes
 # <project>_mdf-data and <project>_mdf-state of the Docker daemon the receipt of this checkout names (.docker-daemon,
 # MFL053); `make down` stops everything and keeps both, with the weights. `make backup` and `make restore` move them.
+# The spend ledgers with a cap (gpu-ledger/, bench/runs/) are a folder of the host instead, MDF_COMPOSE_LEDGER_DIR
+# (MFL067 B): `make up LEDGER=new` makes a new one, `make ledger-move` moves them from a state volume of before.
 .DEFAULT_GOAL := help
 SHELL := /bin/sh
 # this Makefile, one argument even on a path with spaces (`make help`)
@@ -38,11 +40,18 @@ TOOLS := $(COMPOSE) --profile tools
 # every recipe of the product starts here: the functions of the preflight and what compose.yaml interpolates
 PRODUCT = set -eu; . scripts/env-preflight.sh; compose_environment "$(ENV)"
 # `make down` and `make clean` go on with the old lines MDF_COMPOSE_DATA and MDF_COMPOSE_STATE of the env file, and say
-# so; every other recipe stops on them (MFL053, E4)
+# so; every other recipe stops on them (MFL053, E4). They mount no ledger: MDF_COMPOSE_LEDGER_DIR is not asked for
 STOPPING = set -eu; . scripts/env-preflight.sh; compose_environment "$(ENV)" warn
+# `make server-*`, on the machine of the GPU: no archive, no state, no ledger (MFL067 B, E7)
+SERVING = set -eu; . scripts/env-preflight.sh; compose_environment "$(ENV)" server
 # every recipe that mounts the archive or the state: on the Docker daemon the receipt of the checkout names, with the
 # two volumes there (MFL053)
 BOUND = $(PRODUCT); daemon_receipt check
+# every recipe that mounts the ledger folder (MFL067 B): the folder checked (ledger_check) and the second wall, the
+# state volume without spend ledgers the folder does not account for (ledger_wall: `full` reads the volume, `frequent`
+# trusts a worker running with the two binds of the folder, decision of 2026-12-21 (a))
+MOUNTED = $(BOUND); ledger_check; ledger_wall full
+MOUNTED_FREQUENT = $(BOUND); ledger_check; ledger_wall frequent
 # The `config` step as a gate, before any service is started or created again: it validates the env file and
 # compares its settings with the identity of the archive. A service refused by its archive would leave with 1 and
 # compose would start it again for ever; here the command stops instead, with the reason and the way out. When it
@@ -68,7 +77,7 @@ GIVEN = $(if $(filter command line,$(origin $(1))),$($(1)))
 
 .PHONY: help builder images test check test-components up down restart rebuild status logs prepare install-cli bench clean clean-archive \
 	gpu-prepare gpu-up gpu-down server-prepare server-up server-down runpod runpod-session run-tool run-tool-tests bind-daemon \
-	backup restore backup-folders config-put config-get
+	backup restore backup-folders config-put config-get ledger-move ledger-clean-volume
 
 help: ## list the commands
 	@awk -F':.*## ' '/^[a-z][a-z-]*:.*## / { printf "  make %-16s %s\n", $$1, $$2 }' "$(THIS_MAKEFILE)"
@@ -86,7 +95,8 @@ images: builder ## build the images mdf-app:engine and mdf-app:dev from this wor
 # `make up`, in order, each step skipping what is already done and verified:
 #   1. preflight: the host (an ordinary user, Docker Engine 26+, cgroup v2, a local socket), the env file on its
 #      original path (a link, another type or another owner stop here; another mode becomes 0600, and it is said),
-#      and the receipt of the Docker daemon (.docker-daemon, MFL053): the archive and the state are on the daemon it
+#      the ledger folder (MDF_COMPOSE_LEDGER_DIR, MFL067 B: absent only with LEDGER=new on the command line) and the
+#      receipt of the Docker daemon (.docker-daemon, MFL053): the archive and the state are on the daemon it
 #      names, or the command stops with the ways out; the first start on a daemon is said once, with
 #      `make bind-daemon CONFIRM=new`;
 #   2. the images `engine` and `api`, built from this working copy with the capped builder of the Docker context in
@@ -94,14 +104,16 @@ images: builder ## build the images mdf-app:engine and mdf-app:dev from this wor
 #   3. the access to the Docker socket with the identity the launcher will have (`docker_identity`: the user and the
 #      group of the socket, or 0:0 of a rootless daemon): refused here, with the reason, in place of a launcher that
 #      restarts forever; then `init`, which makes the volumes missing (one line for each new one: its name, the context
-#      and the daemon) and gives their roots to the user;
+#      and the daemon) and gives their roots to the user, and `admin-mounts`, the mount points of the ledger folder in
+#      the state volume; then, with LEDGER=new and no folder, a new empty one (only when the state volume holds no
+#      spend ledger), otherwise the second wall (ledger_wall full);
 #   4. `init` and `config`: an env file the services or the archive would refuse stops here, with the reason,
 #      before anything is started;
 #   5. `make prepare`: the toolchain image and the weights of the Marker route;
 #   6. the services; the first heartbeat of the worker is awaited through nginx, the only door, and the URL is
 #      printed. A service that Docker had to start again in the meantime (it leaves with an error: the restart
 #      policy starts it again for ever) is named, with the last error line of its log, also when the wait ends well.
-up: ## start the product: preflight, images, toolchain and weights, then the services on 127.0.0.1 (the first run downloads 2-3 GB)
+up: ## start the product: preflight, images, toolchain and weights, then the services on 127.0.0.1 (LEDGER=new the first time; the first run downloads 2-3 GB)
 	@set -eu; . scripts/env-preflight.sh; \
 	docker_host_check || { echo "up: stopped at the preflight of the host" >&2; exit 1; }; \
 	case "$$(env_state "$(ENV)")" in \
@@ -113,6 +125,13 @@ up: ## start the product: preflight, images, toolchain and weights, then the ser
 	  owner) echo "up: $(ENV) belongs to another user" >&2; exit 1 ;; \
 	esac; \
 	compose_environment "$(ENV)"; \
+	case "$(call GIVEN,LEDGER)" in \
+	  "") ledger_check || { echo "up: stopped at the ledger folder: nothing was started" >&2; exit 1; } ;; \
+	  new) ledger_check new || { echo "up: stopped at the ledger folder: nothing was started" >&2; exit 1; }; \
+	    [ "$$mdf_ledger_state" = absent ] \
+	      || echo "up: LEDGER=new, and the ledger folder $$mdf_ledger is there: it is used as it is, nothing is made" ;; \
+	  *) echo "up: LEDGER= is new (a new ledger folder) or not given" >&2; exit 1 ;; \
+	esac; \
 	daemon_receipt up || { echo "up: stopped at the receipt of the Docker daemon of the archive" >&2; exit 1; }; \
 	echo "== images"; \
 	mdf_builder=$$(docker_builder "$(BUILDER_GIVEN)"); \
@@ -126,6 +145,15 @@ up: ## start the product: preflight, images, toolchain and weights, then the ser
 	$(COMPOSE) run --rm --no-deps -T init > /dev/null \
 	  || { echo "up: init did not prepare the volumes (above): nothing was started" >&2; exit 1; }; \
 	volumes_made || { echo "up: stopped at the volumes of the archive and of the state" >&2; exit 1; }; \
+	admin_run admin-mounts \
+	  || { echo "up: the mount points of the ledger folder cannot be made in the state volume (above): nothing was started" >&2; exit 1; }; \
+	echo "== spend ledgers"; \
+	if [ "$$mdf_ledger_state" = absent ]; then \
+	  ledger_new_run || { echo "up: stopped at the ledger folder: nothing was started" >&2; exit 1; }; \
+	else \
+	  ledger_wall full || { echo "up: stopped at the ledger folder: nothing was started" >&2; exit 1; }; \
+	  echo "ledger: $$mdf_ledger"; \
+	fi; \
 	echo "== settings"; \
 	refused=$$($(GATE) 2> /dev/null) || { echo "$$refused" >&2; echo "up: the env file is refused (above): nothing was started" >&2; exit 1; }; \
 	$(MAKE) --no-print-directory prepare ENV="$(ENV)" PREPARE="$(PREPARE)" CPU_SERVER="$(CPU_SERVER)" BUILDER="$(BUILDER_GIVEN)"; \
@@ -143,8 +171,9 @@ up: ## start the product: preflight, images, toolchain and weights, then the ser
 	echo "up: ready at $$url (archive: volume $${COMPOSE_PROJECT_NAME}_mdf-data, context $$mdf_context)"; \
 	$(MAKE) --no-print-directory status ENV="$(ENV)"
 
+# The checks of the receipt and of the ledger folder are those of scripts/prepare-toolchain.sh, at its start (one place)
 prepare: ## the toolchain image and the weights of the Marker route (PREPARE=--no-cache builds again; CPU_SERVER=1 adds the local CPU server, 1.4 GB)
-	@$(BOUND); \
+	@$(PRODUCT); \
 	echo "== toolchain image"; \
 	BUILDER="$(BUILDER_GIVEN)" scripts/prepare-toolchain.sh "$(ENV)" $(PREPARE); \
 	echo "== weights of the Marker route"; \
@@ -155,7 +184,7 @@ prepare: ## the toolchain image and the weights of the Marker route (PREPARE=--n
 # and nothing is downloaded; the env file is looked at again, and one that is not safe stops only the routes
 # with a key (the worker says which), not the start.
 restart: ## create the services again (after a change of .env); no build, no download
-	@$(BOUND); \
+	@$(MOUNTED); \
 	case "$$(env_state "$(ENV)")" in \
 	  ok) ;; \
 	  mode) echo "restart: $(ENV) is not 0600: the routes with a key will not work (\`make up\` gives it its mode)" ;; \
@@ -198,7 +227,7 @@ logs: ## the logs of the services (SERVICE=worker for one, FOLLOW=1 to follow)
 # runs are in the state folder, under bench/. Nothing is downloaded by `run`: the sources come from
 # `make bench BENCH="fetch --level quick"`, once.
 bench: ## run the bench of the local routes in a container (BENCH="..." gives other arguments to `mdf bench`)
-	@$(BOUND); \
+	@$(MOUNTED_FREQUENT); \
 	[ -n "$$($(TOOLS) ps --status running -q launcher 2> /dev/null)" ] \
 	  || { echo "bench: the product is not running: run make up" >&2; exit 1; }; \
 	$(TOOLS) run --rm -T --no-deps bench mdf bench $(BENCH)
@@ -209,7 +238,7 @@ bench: ## run the bench of the local routes in a container (BENCH="..." gives ot
 ARGS ?=
 DIR ?=
 TOOL ?=
-DRIVERS_READY = set -eu; . scripts/env-preflight.sh; gpu_env_ready "$(ENV)"; compose_environment "$(ENV)"; daemon_receipt check; gpu_drivers_ready
+DRIVERS_READY = set -eu; . scripts/env-preflight.sh; gpu_env_ready "$(ENV)"; compose_environment "$(ENV)"; daemon_receipt check; ledger_check; ledger_wall frequent; gpu_drivers_ready
 runpod: ## RunPod endpoints and volumes of the GPU presets, after make up (ARGS="create --preset NAME --name N --dry-run")
 	@$(DRIVERS_READY); \
 	drivers_run drivers python -I -B -m markdown_for_llms.gpu.driver_entry runpod \
@@ -273,8 +302,11 @@ bind-daemon: ## the Docker daemon in use for the archive and the state of this c
 backup: ## a backup of the archive and the state into MDF_COMPOSE_BACKUP_DIR (./backups), with the product stopped; it prints its folder
 	@$(PRODUCT); backup_run "$(BUILDER_GIVEN)"
 
-restore: ## a backup into the volumes of this checkout, absent or empty (BACKUP=<its folder>), with the product stopped; it resumes one not finished
-	@$(PRODUCT); restore_run "$(call GIVEN,BACKUP)" "$(BUILDER_GIVEN)"
+# MFL067 B: the backup takes the spend ledgers from the ledger folder (read-only), from the state volume when it is not
+# there yet; the restore never writes over a folder that is there, and stops when it does not hold the ledgers of the
+# backup; without one, LEDGER=new makes it from the backup
+restore: ## a backup into the volumes of this checkout, absent or empty (BACKUP=<its folder>, LEDGER=new without a ledger folder), with the product stopped; it resumes one not finished
+	@$(PRODUCT); restore_run "$(call GIVEN,BACKUP)" "$(BUILDER_GIVEN)" "$(call GIVEN,LEDGER)"
 
 backup-folders: ## only to move from the folders of before: a backup of a state folder (STATE=./state), for make restore
 	@$(PRODUCT); backup_folders_run "$(call GIVEN,STATE)" "$(BUILDER_GIVEN)"
@@ -284,6 +316,17 @@ config-put: ## servers.json or a CA file <name>.pem into config/ of the state vo
 
 config-get: ## a file of config/ of the state volume into a new file of yours (NAME=servers.json OUT=...)
 	@$(PRODUCT); config_get "$(call GIVEN,NAME)" "$(call GIVEN,OUT)" "$(BUILDER_GIVEN)"
+
+# The spend ledgers with a cap in the folder of the host (MFL067 B, INF176), with the product stopped. `ledger-move`
+# copies gpu-ledger/ and bench/runs/ of a state volume of before into a new folder MDF_COMPOSE_LEDGER_DIR, made aside
+# and published by one rename, with the fingerprint of the volume checked before and after: the volume keeps its copy.
+# Once the folder is in a backup of the home, `ledger-clean-volume` empties that copy, with the fingerprint the move
+# printed: what is left are the two mount points; config/ and bench/cache stay. The folder is never removed by make.
+ledger-move: ## the spend ledgers of the state volume into a new folder MDF_COMPOSE_LEDGER_DIR, with the product stopped (once, for a checkout of before)
+	@$(PRODUCT); ledger_move_run "$(BUILDER_GIVEN)"
+
+ledger-clean-volume: ## after ledger-move and a backup of the home: the copy of the spend ledgers left in the state volume, emptied (CONFIRM=<the fingerprint of the move>)
+	@$(PRODUCT); ledger_clean_volume_run "$(call GIVEN,CONFIRM)" "$(BUILDER_GIVEN)"
 
 # --- the GPUs of the user (MFL051 B): designed and tested with fake servers only --------------------------------
 # The local GPU is the profile `gpu` of compose.yaml, next to the product: `make gpu-prepare` once (the vLLM image,
@@ -313,16 +356,16 @@ gpu-down: ## stop the local GPU; the weights stay
 	echo "gpu-down: the local GPU is stopped"
 
 server-prepare: ## on the machine of the GPU: the weights of the remote server, once
-	@$(PRODUCT); server_environment "$(ENV)" || exit 1; gpu_host_check || exit 1; \
+	@$(SERVING); server_environment "$(ENV)" || exit 1; gpu_host_check || exit 1; \
 	$(SERVER) --profile prepare run --rm -T server-prepare
 
 server-up: ## on the machine of the GPU: start the remote server, TLS on MDF_COMPOSE_SERVER_ADDRESS:23467
-	@$(PRODUCT); server_environment "$(ENV)" || exit 1; gpu_host_check || exit 1; \
+	@$(SERVING); server_environment "$(ENV)" || exit 1; gpu_host_check || exit 1; \
 	$(SERVER) up -d --no-build --remove-orphans; \
 	echo "server-up: https://$$MDF_COMPOSE_SERVER_ADDRESS:$$MDF_COMPOSE_SERVER_PORT (vLLM starts in some minutes)"
 
 server-down: ## on the machine of the GPU: stop the remote server; the weights stay
-	@$(PRODUCT); server_environment "$(ENV)" || exit 1; $(SERVER) down --remove-orphans
+	@$(SERVING); server_environment "$(ENV)" || exit 1; $(SERVER) down --remove-orphans
 
 # --- the checks -------------------------------------------------------------------------------------------
 # The suite and the full check run in a container of the image `dev`, next to a launcher of their own

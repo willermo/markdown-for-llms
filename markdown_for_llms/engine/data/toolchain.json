@@ -1,12 +1,12 @@
 {
  "schema": "mdf-bench-toolchain/1",
  "context": {
-  "Dockerfile": "2eff64654c3fadb13bbbffb24cee453d94de7056fbc8060c278a783a10b6a9c2",
+  "Dockerfile": "cc595052d40c5f2e573784a583961fec2b74ef34f1f5ff2c6ba7046067ab2ada",
   "content-manifest.sh": "de782de1cc11aeb20b6889aeb07d1b1c891a2f2be465c9f13668ee87fb648736",
   "pixi.lock": "5452175af57bb8585f33a8dbf3f273607287e1d3c1430121a09bdaeab3511af8",
   "pixi.toml": "bdac5b81b49265ef93a3494d76ea0fee158a3745b0d336735fd3dead8b8ff874"
  },
- "content_sha256": "dcc2395ac8922f90e926952475e4a32f43555afd5b0dcbd5b8204e46f42d2c84",
+ "content_sha256": "acddca0c89d2be8f4a864b903e038210aad4dd45606b3dabcaf1b64ae8ce927d",
  "config": {
   "Env": [
    "PATH=/opt/djvulibre/bin:/opt/toolchain/.pixi/envs/default/bin:/usr/local/bin:/usr/bin:/bin",
@@ -27,7 +27,7 @@
   "soffice": "26.8.3.1",
   "gs": "10.08.0"
  },
- "image_id": "sha256:810ca7e109f79b3bd70d0e763c33601f3068db9eca7df148554cb81711dc725f",
+ "image_id": "sha256:21c2fa394cf863ef2d005c55ce92f939c0c5b418cbc61d70d7e6d98717b31839",
  "builder": {
   "image": "moby/buildkit@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe",
   "memory": "6g"

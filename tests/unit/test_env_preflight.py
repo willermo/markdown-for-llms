@@ -75,9 +75,17 @@ case "$*" in
       printf 'Status:                running\nBuildKit version:      v0.35.1\n\n'
     done ;;
   "buildx create "*) : > "$FAKE_STATE/created"; echo "$3" ;;
+  # MFL067 B, the second wall: the worker of the project (FAKE_STATE/worker, its mounts in <id>.inspect) and the scan of
+  # the spend ledgers of the state volume in `admin-state` (FAKE_STATE/scan; by default none, the mount points there)
+  "compose --env-file /dev/null ps --status running -q worker") cat "$FAKE_STATE/worker" 2> /dev/null || : ;;
+  "compose --progress quiet --env-file /dev/null --profile admin run --rm --no-deps -T --pull never admin-state sh -c "*)
+    [ -z "${FAKE_SCAN_FAILS:-}" ] || { echo "Error response from daemon: No such image: mdf-app:engine" >&2; exit 1; }
+    cat "$FAKE_STATE/scan" 2> /dev/null \
+      || printf 'files=0\nfingerprint=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nmounts=ok\n' ;;
   *) echo "unexpected: $*" >&2; exit 9 ;;
 esac
 '''
+EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"     # the fingerprint of no file
 
 
 class HostTestCase(unittest.TestCase):
@@ -106,7 +114,9 @@ class HostTestCase(unittest.TestCase):
         self.fake_state.mkdir()
         self.env = {"PATH": "%s:%s" % (bin_dir, os.environ.get("PATH", "/usr/bin:/bin")), "FAKE_SOCKET": str(self.socket),
                     "FAKE_API": "1.45", "FAKE_NORMAL": NORMAL, "FAKE_DEFAULT_ID": DAEMON_ID, "FAKE_BUILDKIT": BUILDKIT,
-                    "FAKE_STATE": str(self.fake_state), **host}
+                    "FAKE_STATE": str(self.fake_state), **host,
+                    # MFL067 B: the folder of the spend ledgers, mandatory; a path of the test, absent until a test makes it
+                    "MDF_COMPOSE_LEDGER_DIR": str(self.base / "ledger")}
 
     PROJECT = "mycheckout_1"                                            # the compose project of the checkout
 
@@ -128,6 +138,26 @@ class HostTestCase(unittest.TestCase):
         for which in volumes:
             self.volume(which)
         return path
+
+    def ledger(self, path=None, made="new", origin="none", fingerprint=EMPTY_SHA):
+        """MFL067 B: a ledger folder as `make up LEDGER=new` makes it: 0700, the two trees, its receipt 0600 written
+        last; by default the folder MDF_COMPOSE_LEDGER_DIR of the test."""
+        root = Path(path or self.env["MDF_COMPOSE_LEDGER_DIR"])
+        for folder in (root, root / "gpu-ledger", root / "bench", root / "bench" / "runs"):
+            folder.mkdir(mode=0o700)
+            folder.chmod(0o700)
+        receipt = root / "receipt"
+        receipt.write_text("made=%s\nat=2026-12-21T12:00:00Z\nfrom=%s\nfiles=0\nfingerprint=%s\n" % (made, origin, fingerprint))
+        receipt.chmod(0o600)
+        return root
+
+    def worker_bound(self, root=None, gpu=None, runs=None):
+        """The worker of the project running, with the two binds of the ledger folder (or the sources given)."""
+        root = Path(root or self.env["MDF_COMPOSE_LEDGER_DIR"])
+        (self.fake_state / "worker").write_text("w1\n")
+        (self.fake_state / "w1.inspect").write_text(
+            "/data=/var/lib/docker/volumes/x/_data\n/state/gpu-ledger=%s\n/state/bench/runs=%s\n"
+            % (gpu or root / "gpu-ledger", runs or root / "bench" / "runs"))
 
     def sh(self, code, env=None, shell="sh"):
         proc = subprocess.run([shell, "-euc", '. "%s"; %s' % (SCRIPT, code)], capture_output=True, text=True,
@@ -560,6 +590,8 @@ class DriversTargetsTests(PreflightTests):
         (self.checkout / "scripts").mkdir()
         (self.checkout / "scripts" / "env-preflight.sh").write_text(SCRIPT.read_text())
         self.bind()                                                      # MFL060: bound to the daemon of the fake
+        self.ledger()                                                    # MFL067 B: the ledger folder,
+        self.worker_bound()                                              # and the worker running with its binds
 
     def target(self, target, env_file, args="catalog", extra=None):
         code = expand(target, {"ENV": str(env_file), "ARGS": args, "DIR": "temp/run1", "TOOL": "p0_read.py"})
@@ -889,7 +921,8 @@ class IdentityTests(HostTestCase):
         self.env.update(FAKE_LOG=str(self.log))
 
     def identity(self, env=None):
-        status, out, err = self.sh('docker_identity; env | grep "^MDF_COMPOSE_" | sort; echo passed', env)
+        status, out, err = self.sh('docker_identity; env | grep "^MDF_COMPOSE_" | grep -v "^MDF_COMPOSE_LEDGER_DIR=" | sort;'
+                                   ' echo passed', env)
         return status, out.splitlines(), err
 
     def expected(self, uid, gid, docker_gid, fault, socket=None):
@@ -1052,7 +1085,7 @@ case "$*" in
     id=$(cat "$(image mdf-bench-toolchain:candidate)") || { echo "no candidate" >&2; exit 1; }
     echo "toolchain candidate ok mdf-bench-toolchain:0123456789abcdef ${FAKE_VERDICT_ID:-$id} docker 29.1.0" ;;
   "image rm mdf-bench-toolchain:candidate") rm -f "$(image mdf-bench-toolchain:candidate)" ;;
-  *) echo "unexpected: $*" >&2; exit 9 ;;
+  *) FAKE_LOG= exec "$(dirname "$0")/docker-base" "$@" ;;              # MFL067 B: the receipt and the wall
 esac
 '''
 
@@ -1067,10 +1100,14 @@ class PrepareToolchainTests(HostTestCase):
 
     def setUp(self):
         super().setUp()
+        (self.base / "bin" / "docker").rename(self.base / "bin" / "docker-base")
         (self.base / "bin" / "docker").write_text(PREPARE_DOCKER)
+        (self.base / "bin" / "docker").chmod(0o755)
         self.log = self.base / "docker.log"
         self.log.write_text("")
         self.env.update(FAKE_LOG=str(self.log), FAKE_OPTIONS=ROOTLESS, FAKE_IID=self.IID, FAKE_ID=self.ID)
+        self.bind()                                                      # E7, MFL067 B: the receipt and the volumes,
+        self.ledger()                                                    # and the ledger folder, checked first
         scripts = self.checkout / "scripts"
         (scripts / "bench-toolchain").mkdir(parents=True)
         (scripts / "bench-toolchain" / "Dockerfile").write_text("FROM scratch\n")

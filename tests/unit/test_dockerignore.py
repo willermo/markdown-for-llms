@@ -9,6 +9,7 @@ The second part keeps the values the Dockerfile and the Makefile repeat equal to
 and the Setuptools wheel of the guard of the full check, the version of uv of `pyproject.toml`, the base image of
 the toolchain image, the builder of `toolchain.json`, the build inputs of the payload gate.
 """
+import datetime
 import importlib.util
 import json
 from pathlib import Path
@@ -217,6 +218,17 @@ class TestPins(unittest.TestCase):
             self.assertIn("rm -f /etc/apt/sources.list.d/debian.sources", run, name)
         self.assertEqual(len(re.findall(r"snapshot\.debian\.org", self.dockerfile)), 5)     # the header and the two stages
 
+    def test_agents_md_names_the_snapshot_of_the_dockerfiles(self):
+        """MFL067: the snapshot AGENTS.md declares ("Dependencies and versions") is the one of the Dockerfiles, and
+        its next move is due within a month of it: the date there does not stay behind a move."""
+        agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        snapshot = re.search(r"^ARG SNAPSHOT=(\S+)$", self.dockerfile, re.M).group(1)
+        self.assertEqual(re.findall(r"`SNAPSHOT` is `([0-9]{8}T[0-9]{6}Z)`", agents), [snapshot])
+        due = re.findall(r"The next move is due by ([0-9]{4}-[0-9]{2}-[0-9]{2})\.", agents)
+        self.assertEqual(len(due), 1, due)
+        taken = datetime.datetime.strptime(snapshot, "%Y%m%dT%H%M%SZ").date()
+        self.assertTrue(taken < datetime.date.fromisoformat(due[0]) <= taken + datetime.timedelta(days=31), due)
+
     def test_no_unpinned_download(self):
         self.assertNotRegex(self.dockerfile, r"apt install|pip install (?!--python)")
         adds = re.findall(r"^ADD (.*)$", self.dockerfile, re.M)
@@ -241,6 +253,13 @@ class TestPins(unittest.TestCase):
         self.assertEqual(re.findall(r"pip install ([^&]*)", code),
                          ["--python /opt/modal/bin/python --require-hashes --no-deps -r /tmp/modal-requirements.txt "])
         self.assertNotRegex(code, r"(?<!uv )\bpip3? install|-m pip|pip sync|uv tool|uv add")
+
+    def test_the_conda_environment_of_the_toolchain_is_from_its_lock(self):
+        """MFL067: `pixi install --locked`, never `--frozen`: a pixi.toml that pixi.lock does not match stops the
+        build instead of installing an environment the manifest does not describe."""
+        toolchain = (ROOT / "scripts/bench-toolchain/Dockerfile").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"pixi install (--\S+)", toolchain), ["--locked"])
+        self.assertNotIn("--frozen", toolchain)
 
     def test_the_builder_of_the_makefile_is_the_one_of_toolchain_json(self):
         spec = json.loads((ROOT / "markdown_for_llms/engine/data/toolchain.json").read_text())["builder"]

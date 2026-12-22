@@ -20,6 +20,8 @@
 #   4. only then the image gets its tag, by the ID the launcher verified, and the tag `candidate` is removed, also
 #      when a step fails.
 # The launcher of the project is started when it does not run (with `init` before it); nothing else is.
+# Before anything (E7, MFL067 B): the receipt of the Docker daemon (`daemon_receipt check`), the ledger folder the `cli`
+# container mounts (`ledger_check`) and the second wall (`ledger_wall frequent`); also when `make up` calls it.
 set -eu
 
 [ "$#" -ge 1 ] || { echo "usage: scripts/prepare-toolchain.sh ENV_FILE [--no-cache]" >&2; exit 2; }
@@ -30,6 +32,9 @@ top=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$top"
 . scripts/env-preflight.sh
 compose_environment "$env_file"
+daemon_receipt check
+ledger_check
+ledger_wall frequent
 builder=$(docker_builder "${BUILDER:-}")
 ENGINE_IMAGE=${MDF_COMPOSE_ENGINE_IMAGE:-mdf-app:engine}
 compose="docker compose --env-file /dev/null --profile tools"

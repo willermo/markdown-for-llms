@@ -14,20 +14,23 @@ For someone who wants to convert documents on their own computer, from the brows
 ```bash
 git clone <repository> markdown-for-llms && cd markdown-for-llms
 cp .env.example .env        # every line is a default: edit only what you need
-make up
+# set MDF_COMPOSE_LEDGER_DIR in .env: an absolute path outside the checkout, for example
+# /home/<user>/.local/share/markdown-for-llms (see "The spend ledgers on the host")
+make bind-daemon CONFIRM=new   # the first start only: this checkout keeps its archive on the Docker daemon in use
+make up LEDGER=new             # the first start only, on a machine with no spend ledger yet: it makes that folder, empty
 ```
 
-`make up` does, in order, skipping what is already done: the checks of the host and of `.env`, and the Docker daemon of the archive; the images of the product (the first build downloads 2-3 GB); the check that the launcher will reach the Docker socket as your user; the volumes of the archive and of the state; the settings (`.env` validated against the archive); the toolchain image and the 18 weight files of the Marker route (about 111 MB); then the services. It waits for the worker and prints the address, `http://127.0.0.1:23465` by default, with the state of every route. A second `make up` takes some tens of seconds.
+`make up` does, in order, skipping what is already done: the checks of the host and of `.env`, the folder of the spend ledgers, and the Docker daemon of the archive; the images of the product (the first build downloads 2-3 GB); the check that the launcher will reach the Docker socket as your user; the volumes of the archive and of the state; the settings (`.env` validated against the archive); the toolchain image and the 18 weight files of the Marker route (about 111 MB); then the services. It waits for the worker and prints the address, `http://127.0.0.1:23465` by default, with the state of every route. A second `make up` takes some tens of seconds.
 
-The archive (your documents and their conversions) and the state (the spend ledger of the rented GPUs, `config/servers.json`, the runs of the bench) are two named volumes of Docker, `<project>_mdf-data` and `<project>_mdf-state`, where `<project>` is the name of the checkout directory. `make down` and `make clean` never remove them; `make backup` copies them into a folder of plain files ([Back up and restore](#back-up-and-restore)). Two checkouts in two directories share nothing but the images. The name of the directory is the name of the volumes: a checkout moved to a directory of another name finds no volumes, and its next `make up` makes a new, empty archive (it says `new` for each volume). Before such a move run `make backup`, and after it `make restore BACKUP=<folder>`; the volumes of the old name stay until you remove them.
+The archive (your documents and their conversions) and the state (`config/servers.json`, the cache of the bench) are two named volumes of Docker, `<project>_mdf-data` and `<project>_mdf-state`, where `<project>` is the name of the checkout directory. `make down` and `make clean` never remove them; `make backup` copies them into a folder of plain files ([Back up and restore](#back-up-and-restore)). The spend ledgers are not in them: they are a folder of the host ([The spend ledgers on the host](#the-spend-ledgers-on-the-host)). Two checkouts in two directories share nothing but the images and, when their `.env` name the same folder, the spend ledgers. The name of the directory is the name of the volumes: a checkout moved to a directory of another name finds no volumes, and its next `make up` makes a new, empty archive (it says `new` for each volume). Before such a move run `make backup`, and after it `make restore BACKUP=<folder>`; the volumes of the old name stay until you remove them.
 
-The first `make up` of a checkout on a Docker daemon stops once, before it creates anything:
+Without `make bind-daemon CONFIRM=new`, the first `make up` of a checkout on a Docker daemon stops before it creates anything:
 
 ```text
-up: no archive and no receipt of this checkout on the Docker daemon <id> (context <c>). If this is the first start on this machine: make bind-daemon CONFIRM=new, then make up. If the archive is on another daemon: DOCKER_CONTEXT=<its context> make up. To bring a backup here: make restore BACKUP=<folder>.
+up: no archive and no receipt of this checkout on the Docker daemon <id> (context <c>). If this is the first start on this machine: make bind-daemon CONFIRM=new, then make up (LEDGER=new only where there is no spend ledger yet). If the archive is on another daemon: DOCKER_CONTEXT=<its context> make up. To bring a backup here: make restore BACKUP=<folder>.
 ```
 
-On a first start run `make bind-daemon CONFIRM=new`, then `make up`: it says `archive: volume <project>_mdf-data, new (context <c>, daemon <id>)`, the same for the state, and goes on. `make bind-daemon` writes the receipt of the checkout, `.docker-daemon` (mode 0600, ignored by git, never mounted in a container): the daemon of the two volumes. From then on every command that uses them stops on another daemon, and says how to go on ([Change of Docker daemon](#change-of-docker-daemon)). A new worktree or clone of the repository has no receipt: its first `make up` is a first start too.
+After it, `make up` says `archive: volume <project>_mdf-data, new (context <c>, daemon <id>)`, the same for the state, and goes on. `LEDGER=new` is only for a machine with no spend ledger yet: when the folder is already there, because another checkout made it, a plain `make up` uses it; when the ledgers are in a state volume of a version before or in a backup, bring them with `make ledger-move` or `make restore` ([The spend ledgers on the host](#the-spend-ledgers-on-the-host)). `make bind-daemon` writes the receipt of the checkout, `.docker-daemon` (mode 0600, ignored by git, never mounted in a container): the daemon of the two volumes. From then on every command that uses them stops on another daemon, and says how to go on ([Change of Docker daemon](#change-of-docker-daemon)). A new worktree or clone of the repository has no receipt: its first start asks for `make bind-daemon CONFIRM=new` too.
 
 That sharing is a limit, for whoever keeps two working copies on one Docker daemon. All of them build and use the same two tags, `mdf-app:engine` and `mdf-app:api`: a `make up` or `make rebuild` in one copy changes the images that `make restart` and `mdf` (`bin/mdf`) use in the other, so the services created again there, and the one-off container of `mdf`, run the code of the other copy. The worker compares its code with that of the launcher at every check of the routes and takes no job while they differ (`isolation_unavailable`, `stale engine image`), but that covers a difference between those two alone: it does not see a `make restart` that created both again from the tag of the other copy, nor an `mdf convert` whose container comes from it. With two copies on one daemon, run `make up` again in the copy you are about to use. `make check`, `make test` and `make test-components` have tags of their own for each invocation and are not concerned.
 
@@ -37,7 +40,7 @@ With a rootless daemon the containers run as UID 0 of your user namespace, which
 
 | Command | What it does |
 | --- | --- |
-| `make up` | checks, builds, prepares and starts; safe to run again |
+| `make up` | checks, builds, prepares and starts; safe to run again (`LEDGER=new` at the first start: it makes the folder of the spend ledgers) |
 | `make status` | the services, the state of every route with what is missing, and a service that Docker had to start again |
 | `make restart` | creates the services again, after a change of `.env`; builds and downloads nothing |
 | `make down` | stops everything; the archive, the state and the weights stay |
@@ -46,9 +49,11 @@ With a rootless daemon the containers run as UID 0 of your user namespace, which
 | `make rebuild` | builds the images without the cache of the layers, then `make up` |
 | `make install-cli` | puts `mdf` on your PATH (`BIN=DIR`, default `~/.local/bin`) |
 | `make bench` | the bench of the local routes (`BENCH="..."` for other arguments; see [the bench guide](bench.md)) |
-| `make clean` | removes the containers, the networks and the work volumes; never the archive, the state or the weights |
+| `make clean` | removes the containers, the networks and the work volumes; never the archive, the state, the spend ledgers or the weights |
 | `make backup` | copies the archive and the state into a new folder of `MDF_COMPOSE_BACKUP_DIR` (`./backups`), with the product stopped, and prints it ([Back up and restore](#back-up-and-restore)) |
-| `make restore BACKUP=<folder>` | brings a backup into the volumes of this checkout, absent or empty, with the product stopped; it resumes one that did not finish |
+| `make restore BACKUP=<folder>` | brings a backup into the volumes of this checkout, absent or empty, with the product stopped; it resumes one that did not finish (`LEDGER=new` when the folder of the spend ledgers is not there: it makes it from the backup) |
+| `make ledger-move` | moves the spend ledgers from the state volume of a version before into the folder of the host, with the product stopped ([The spend ledgers on the host](#the-spend-ledgers-on-the-host)) |
+| `make ledger-clean-volume CONFIRM=<fingerprint>` | empties the copy that `make ledger-move` left in the state volume, with the product stopped |
 | `make config-put FILE=<file>`, `make config-get NAME=<name> OUT=<file>` | writes `servers.json` or a CA file `<name>.pem` into `config/` of the state, or copies one into a new file ([The files of config](#the-files-of-config)) |
 | `make clean-archive CONFIRM=<id>` | deletes the archive volume, only with the identifier of its archive and the product stopped; the state stays |
 | `make bind-daemon CONFIRM=new` | the first start of this checkout on the Docker daemon in use (`CONFIRM=<the ID of the receipt>` to use this daemon from now on, without the data of the other), with the product stopped |
@@ -62,6 +67,7 @@ With a rootless daemon the containers run as UID 0 of your user namespace, which
 `.env` is the one file of settings and keys. `make up` gives it mode 0600 and refuses a link, something that is not a regular file, or a file of another user.
 
 - The settings (the `MDF_` lines) are validated by the `config` step and given to the services. A path of a container (`MDF_DATA_ROOT`, `MDF_MODEL_ROOT`, `MDF_SERVERS`, `MDF_GPU_LEDGER_DIR`) is fixed by compose: leave those lines commented, a value stops `make up` with its name.
+- `MDF_COMPOSE_LEDGER_DIR`, the folder of the spend ledgers, is mandatory and has no default: without it every command that mounts the folder stops and says what to do. The environment wins over `.env` (`MDF_COMPOSE_LEDGER_DIR=... make up`).
 - `MDF_COMPOSE_DATA` and `MDF_COMPOSE_STATE`, the folders of the archive and of the state before the named volumes, stop every command but `make down` and `make clean`, which say so and go on ([Move from the folders data and state](#move-from-the-folders-data-and-state)).
 - The keys are read by name, by the worker and by `mdf` only, each time one is used. No key is in the environment of a container, in `docker inspect`, in a log or in the archive. The API never sees the file.
 - **After any change run `make restart`.** A running container keeps the file it was started with. When the file is replaced on the host (the atomic save of an editor, `sed -i`) or removed, the file the container holds has no name left and is refused: the routes with a key become `broken` and `make status` says to run `make restart`. A replacement always needs `make restart`; and if the old file is still named by a backup (a hard link, or a copy made by renaming it), it can still be read until the restart.
@@ -194,35 +200,69 @@ On the machine of the product:
    `ca_file` pins the authorities the relay trusts for that server, on both of its clients, in place of those of the system; the name in the URL must be a name of the certificate, and a redirect is never followed.
 3. `make restart`. The page images leave this computer for your server: the transit is declared and confirmed for every job (`mdf submit --preset remote-gpu --confirm-transit --wait FILE`, or the box of the Web UI). The client does not verify the weights on the remote machine; it checks the version of vLLM and the model at the readiness of every attempt.
 
+## The spend ledgers on the host
+
+The spend ledgers that carry a cap, `gpu-ledger/` (the rented GPUs: the spend, the windows of the sessions, the receipts of the volumes, the logs of the workers) and `bench/runs/` (the runs of the bench, with their spend), are not in the state volume: they are the folder `MDF_COMPOSE_LEDGER_DIR` of the host, so that the backup of your home takes them while the product runs. A lost ledger cannot be rebuilt, and the caps would start again from zero. The folder holds `gpu-ledger/`, `bench/runs/` and a `receipt` of how it was made. Only `worker` and the one-off `mdf` container mount it, as you; the launcher, the API and the children of the engine never do.
+
+- **The path**: absolute (`.env` does not expand `~`), with no link in it, outside every git work tree (a `git clean` or the removal of a worktree would take it), its parents yours or of root and not writable by others (`/tmp` is fine), never inside the folder of the backups. For example `/home/<user>/.local/share/markdown-for-llms`.
+- **Docker never makes it**: only `make up LEDGER=new` (a new, empty folder), `make ledger-move` (the ledgers of a state volume of before) and `make restore BACKUP=<folder> LEDGER=new` (the ledgers of a backup). Each is built aside, in `.<name>.<new|move|restore>-partial` next to the folder, and published by one rename, its receipt written last. Interrupted, the folder is not there and every command stops, naming the command that completes it; that command resumes from the start.
+- **Its modes**: the folder, `gpu-ledger/`, `bench/` and `bench/runs/` 0700; everything in `gpu-ledger/` 0700 and 0600; nothing under `bench/runs/` writable by group or others, and its `spend.jsonl*` 0600. Every command that mounts it checks it first, and stops on a link, a file of another user, a file it does not expect at its root, or another mode, with the `chmod` to run.
+- **The second wall**: before anything is mounted, the state volume must hold no spend-ledger file the folder does not account for, or the ledgers would split in two. `make up`, `make restart`, `make rebuild` and `make backup` read the volume each time, in a one-off container that makes nothing and pulls no image; `mdf`, `make bench`, `make prepare` and the drivers of the GPUs trust a running worker that has the folder mounted.
+- **Shared**: one folder serves every checkout and worktree that names it, on either Docker daemon; a change of daemon does not move it.
+
+From a version before (the ledgers still in the state volume, the folder not there), with the product stopped from step 2 to step 5:
+
+1. Set `MDF_COMPOSE_LEDGER_DIR` in `.env`. Until then, and until step 3, every command that mounts the folder stops, with the four ways out: correct the value, `make ledger-move`, `make up LEDGER=new` for a machine with no ledger yet, or `make restore BACKUP=<folder> LEDGER=new`.
+2. `make down`, then `make backup`: the ledgers are still taken from the volume, and it says so.
+3. `make ledger-move`. It reads the fingerprint of the ledgers in the volume (the SHA-256 of their `sha256sum` lines, sorted), copies them aside with the state read-only, checks the copy against the volume, and publishes the folder: `moved: volume <F> folder <F> (N files, <folder>)`. A second run says `already moved`. The volume keeps its copy.
+4. Let the backup of your home take the folder, and check that it holds `gpu-ledger/spend.jsonl`.
+5. `make ledger-clean-volume CONFIRM=<F>`, with the fingerprint of step 3. It checks that the volume still holds that copy and the folder every file of it (a spend file of the folder may have grown since), writes a mark `cleaning` into the folder, empties `gpu-ledger/` and `bench/runs/` of the volume, and removes the mark. Interrupted, every command stops on the mark, and the same command resumes it.
+6. `make up`.
+
+The cleaning comes before the product starts again because the product, once in use, can write a receipt of a GPU volume again, remove the lock of a session or make a report again. The folder then no longer holds every file as it was moved, and `make ledger-clean-volume` refuses: it stops, removes nothing, and names the file. Nothing is lost, and there are two ways out:
+
+- **Leave the copy in the volume.** It is harmless: the product reads and writes the folder alone, and each `make up` only says that the copy is still there.
+- **Replace the two volumes from a backup**, with the product stopped, the ledger folder staying where it is:
+  1. `make down`, then `make backup`: it takes the ledgers from the folder, and prints the folder of the backup;
+  2. `make clean-archive CONFIRM=<id>` (without `CONFIRM` it says the identifier) and `docker volume rm <project>_mdf-state`, on the Docker daemon in use by `make`;
+  3. `make restore BACKUP=<that backup>`: it compares the ledger folder with the backup and does not write it, and the new volume has no copy;
+  4. `make up`, without the notice.
+
+  It costs the cache of the bench (`bench/cache`), which no backup takes: a later run of the bench fetches it again, where the sources are still online.
+
+When the file it names is a `spend.jsonl` that is shorter, changed or missing, neither way is for you: the copy in the volume may be the good one. Look at the two files before anything else, and remove neither.
+
+`make down`, `make clean`, `make clean-archive` and `git worktree remove` never touch the folder. To remove it, remove it by hand when no checkout names it any more.
+
 ## Back up and restore
 
 `make backup`, with the product stopped (`make down` first: it refuses while any container of the project runs, the profiles `tools` and `gpu` and the children of the engine included), writes a new folder under `MDF_COMPOSE_BACKUP_DIR` (`./backups` by default, ignored by git; a folder of yours, mode 0700, made when missing; a link, or a folder of another user or writable by others, is refused) and prints it on its last line: `backup: <folder>`. The folder is named `<date and time, UTC>-<identifier of the archive>`, is written as `<name>.partial` and renamed only when every file is verified: a folder without `.partial` is complete. Inside, plain files of yours (0600, folders 0700):
 
 - `data/`: the database (a consistent copy, checked with `integrity_check`), `identity.json`, the sources, the results and the attempts kept;
-- `state/`: `config/`, `gpu-ledger/` whole and `bench/runs/`;
+- `state/`: `config/` from the state volume, and `gpu-ledger/` whole and `bench/runs/` from the folder of the spend ledgers, with the same paths as before (an old backup and a new one have the same layout); the receipt of the folder is not in it. Before `make ledger-move` they are taken from the volume, and `make backup` says so;
 - `manifest.json` (the files with their sizes and SHA-256, what was left out, the archive, and the Docker daemon, context and project it comes from) and `SHA256SUMS`, which `sha256sum -c SHA256SUMS` checks from inside the folder.
 
-Left out: the downloads being prepared, the uploads not finished, the locks and the cache of the bench. Nothing rotates the backups: remove the old ones by hand; your own backup of that folder keeps their history.
+Left out: the downloads being prepared, the uploads not finished, the locks of the archive, and the cache of the bench. The locks inside `gpu-ledger/` and `bench/runs/` (`spend.jsonl.arm-<id>.lock` of a session of a rented GPU, `run.lock` of a run of the bench) are in the backup: the two trees are taken whole. Nothing rotates the backups: remove the old ones by hand; your own backup of that folder keeps their history.
 
 `make restore BACKUP=<folder>`, with the product stopped, brings a backup back:
 
-1. it verifies the whole backup first, and stops on any difference without writing anything or making a volume;
+1. it verifies the whole backup first, and stops on any difference without writing anything or making a volume. When the folder of the spend ledgers is there, it is compared with the backup, read-only: it must hold every ledger file of the backup, the same or a spend file grown since; otherwise the restore stops here, naming the files. A receipt of a GPU volume (`gpu-ledger/volumes/<preset>.json`) newer than the backup stops it too: a restore never writes over a ledger. When the folder is not there, `LEDGER=new` is needed: `make restore BACKUP=<folder> LEDGER=new`;
 2. it shows where the backup comes from (`restore: the backup of the archive <id> from the Docker daemon <d> (context <c>), made <date>`, with `it moves here` when that daemon is not the one in use); this never stops it;
 3. the two volumes of this checkout must be absent or empty: a restore never writes over an archive. `init` makes the missing ones (one line each, as at a first start);
-4. it writes the state, the files of the archive, its database and its identity, verifies each file again, and writes the receipt of the checkout for the daemon in use. It ends with `state: N files verified and written; data: M files`, or `data: none (a new archive at the first start)` for a backup of the state alone. Then `make up`.
+4. it writes the state, the files of the archive, its database and its identity, verifies each file again; with `LEDGER=new` it makes the folder of the spend ledgers from the backup, aside, checks its fingerprint against the backup and publishes it (`ledger: <folder>, made from the backup (made=restored, N files, fingerprint F)`); then it writes the receipt of the checkout for the daemon in use. It ends with `state: N files verified and written; data: M files`, or `data: none (a new archive at the first start)` for a backup of the state alone. Then `make up`.
 
-A restore that did not finish (the machine stopped, a disk full) leaves a mark in the archive volume and in the receipt, and every command stops on it with the two ways out: `make restore BACKUP=<the same folder>` resumes it, writing every file again from the backup and verifying it; `make clean-archive CONFIRM=<id>`, with the identifier the message gives, undoes it, and removes only the volumes that restore found empty, never one that held data before it.
+A restore that did not finish (the machine stopped, a disk full) leaves a mark in the archive volume and in the receipt, and every command stops on it with the two ways out: `make restore BACKUP=<the same folder>` (with `LEDGER=new` when it was given) resumes it, writing every file again from the backup and verifying it; `make clean-archive CONFIRM=<id>`, with the identifier the message gives, undoes it, and removes only the volumes that restore found empty, never one that held data before it.
 
 To replace an archive with a backup: `make backup` first, then `make clean-archive CONFIRM=<id>` and `docker volume rm <project>_mdf-state` (the state goes only by hand), then `make restore BACKUP=<folder>`.
 
 ### Change of Docker daemon
 
-The archive and the state stay on their daemon; a backup moves them, and the receipt follows. From the checkout:
+The archive and the state stay on their daemon; a backup moves them, and the receipt follows. The folder of the spend ledgers is of the host, not of a daemon: it stays where it is, and the restore on the new daemon compares it with the backup. From the checkout:
 
 1. On the old daemon: `DOCKER_CONTEXT=<old> make down`, then `DOCKER_CONTEXT=<old> make backup`; it prints the folder.
 2. On the new daemon: `DOCKER_CONTEXT=<new> make restore BACKUP=<folder>`. It shows the daemon the backup comes from and writes the receipt for the new one.
 3. `DOCKER_CONTEXT=<new> make up`, then `DOCKER_CONTEXT=<new> make status`; `DOCKER_CONTEXT=<new> bin/mdf history` shows the conversions, and `DOCKER_CONTEXT=<new> bin/mdf download <id> --output <file>` downloads the ZIP of one. Every command of this step names the new context: without it a command uses the context selected, which may still be the old one, and stops on the receipt.
-4. **Last, on the old daemon**: `DOCKER_CONTEXT=<old> make clean-archive CONFIRM=<identifier of the archive>` and `DOCKER_CONTEXT=<old> docker volume rm <project>_mdf-state`. The backup stays. Until this step the old volumes are still there: if the receipt is lost in the meantime (`git clean -fdX` removes the files git ignores) and a command runs with the old context, the receipt is written again for the old daemon, where the volumes are, and two archives with two spend ledgers would diverge. Do this step as soon as step 3 is verified.
+4. **Last, on the old daemon**: `DOCKER_CONTEXT=<old> make clean-archive CONFIRM=<identifier of the archive>` and `DOCKER_CONTEXT=<old> docker volume rm <project>_mdf-state`. The backup stays. Until this step the old volumes are still there: if the receipt is lost in the meantime (`git clean -fdX` removes the files git ignores) and a command runs with the old context, the receipt is written again for the old daemon, where the volumes are, and two archives would diverge. Do this step as soon as step 3 is verified.
 
 On a daemon that is not the one of the receipt every command stops with the three ways out: run it on the daemon of the receipt (`DOCKER_CONTEXT=<its context>`), move the data as above, or use the daemon in use from now on without them, `make bind-daemon CONFIRM=<the ID of the receipt>` with the product stopped. When the receipt is missing and the two volumes are on the daemon in use, it is written again by itself, and the command says so.
 
@@ -232,7 +272,7 @@ Before the named volumes the archive was `./data` and the state `./state` (`MDF_
 
 1. Comment out the lines `MDF_COMPOSE_DATA=` and `MDF_COMPOSE_STATE=` of `.env`, in every form (`export`, spaces around `=`): until then every command but `make down` and `make clean` stops on them.
 2. `make backup-folders STATE=./state`: a backup of the state alone, with `config/servers.json`, the `config/*.pem` and `gpu-ledger/` whole; every other entry is left out and listed in its manifest (`docker-daemon`, the copies `*.before-*`, the folders of past runs). It prints the folder.
-3. `make restore BACKUP=<that folder>`: the two volumes are made, the state is written and verified, and the archive is left empty (`data: none (a new archive at the first start)`).
+3. Set `MDF_COMPOSE_LEDGER_DIR` in `.env`, then `make restore BACKUP=<that folder> LEDGER=new`: the two volumes are made, the state is written and verified, the spend ledgers go into the new folder, and the archive is left empty (`data: none (a new archive at the first start)`).
 4. `make up`: the first start makes a new archive in the empty volume.
 
 The documents of the old archive do not move: keep `./data` as long as you need it, and remove `./data` and `./state` by hand when you no longer do.
@@ -260,9 +300,15 @@ Limits you should know:
 | What you see | What to do |
 | --- | --- |
 | `make up` stops at "access to Docker as the launcher" | your user does not reach the Docker socket of the context in use (with the normal daemon through the group of that socket, with a rootless daemon as its owner); the message names the socket and the group |
-| `make up` stops with "no archive and no receipt of this checkout on the Docker daemon" | a first start on this daemon: `make bind-daemon CONFIRM=new`, then `make up`; if the archive is on another daemon, run there |
+| `make up` stops with "no archive and no receipt of this checkout on the Docker daemon" | a first start on this daemon: `make bind-daemon CONFIRM=new`, then `make up` (`LEDGER=new` only where there is no spend ledger yet); if the archive is on another daemon, run there |
 | a command stops with "the archive and the state of this checkout are on the Docker daemon …, not on the one in use" | run the command there (`DOCKER_CONTEXT=<its context>`), or move them ([Change of Docker daemon](#change-of-docker-daemon)); the message gives the commands |
 | a command stops with "a restore of … is not finished" | `make restore BACKUP=<the same folder>` resumes it; `make clean-archive CONFIRM=<id>` undoes it ([Back up and restore](#back-up-and-restore)) |
+| a command stops with "MDF_COMPOSE_LEDGER_DIR is not set" or "the ledger folder … is not there" | set the folder in `.env`; then `make ledger-move` (a checkout of before), `make up LEDGER=new` (a new machine) or `make restore BACKUP=<folder> LEDGER=new` ([The spend ledgers on the host](#the-spend-ledgers-on-the-host)) |
+| a command stops with "an operation on the ledger folder was interrupted" | run the command the message names, with the product stopped: it resumes from the start |
+| a command stops with "the state volume … holds N spend-ledger files … that the ledger folder … does not account for" | the ledgers would split in two: `make down`, then `make ledger-move`, or name in `.env` the folder this checkout moved them to |
+| `make ledger-clean-volume` stops with "… in the ledger folder differs from the copy moved" or "… is missing in the ledger folder" | for a receipt, a lock or a report the product was used after `make ledger-move`: leave the copy, or replace the volumes from a backup ([The spend ledgers on the host](#the-spend-ledgers-on-the-host)); for a `spend.jsonl`, look at the two files and remove neither |
+| a command stops on the mark of a cleaning | `make ledger-clean-volume CONFIRM=<the fingerprint the message gives>` completes it |
+| `make restore` stops with "the ledger folder … does not hold the spend ledgers of the backup" | the folder has files newer than the backup, or other ones: keep the folder, which is the newer ledger; restore into a checkout that names another, absent folder only if you mean to |
 | a command stops on `MDF_COMPOSE_DATA` or `MDF_COMPOSE_STATE` | the folders of before: [Move from the folders data and state](#move-from-the-folders-data-and-state) |
 | a build stops with "the builder … builds on another daemon, or without its caps" | a builder of that name has a node on another daemon, or other limits: remove it with `docker buildx rm <name>` (never done for you), or name another one with `BUILDER=` |
 | `make up` or `make restart` stops at "settings" | the env file is refused: the message names the setting, or says that the archive was created with other settings |
@@ -273,6 +319,6 @@ Limits you should know:
 
 ## Remove it
 
-`make down` stops the product, the local GPU with it. `make clean` also removes the work volumes. What stays, and how to remove it by hand: the archive (`make clean-archive CONFIRM=<id>`, after `make backup` if you want to keep it) and the state (`docker volume rm <project>_mdf-state`, where `<project>` is the name of the checkout directory), the images (`docker image rm mdf-app:engine mdf-app:api mdf-app:dev`, the toolchain image `mdf-bench-toolchain:<tag>`, and after `make gpu-prepare` the vLLM image `vllm/vllm-openai`), the volumes of the weights and of the CPU server (`docker volume rm <project>_mdf-models <project>_mdf-cpu-server <project>_mdf-vllm-models`), the receipt `.docker-daemon`, the folder of the backups, and the folders `./data` and `./state` of a version before the named volumes.
+`make down` stops the product, the local GPU with it. `make clean` also removes the work volumes. What stays, and how to remove it by hand: the archive (`make clean-archive CONFIRM=<id>`, after `make backup` if you want to keep it) and the state (`docker volume rm <project>_mdf-state`, where `<project>` is the name of the checkout directory), the images (`docker image rm mdf-app:engine mdf-app:api mdf-app:dev`, the toolchain image `mdf-bench-toolchain:<tag>`, and after `make gpu-prepare` the vLLM image `vllm/vllm-openai`), the volumes of the weights and of the CPU server (`docker volume rm <project>_mdf-models <project>_mdf-cpu-server <project>_mdf-vllm-models`), the receipt `.docker-daemon`, the folder of the backups, the folders `./data` and `./state` of a version before the named volumes, and the folder of the spend ledgers (`MDF_COMPOSE_LEDGER_DIR`), which nothing of the product removes: remove it last, when no checkout names it.
 
 [Index](../README.md).

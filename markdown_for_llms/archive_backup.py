@@ -12,6 +12,15 @@ with the product stopped:
   mdf restore --from DIR --restore-id ID --found-empty VOLUMES   the restore into /data and /state
   mdf restore --inspect data|state            what a volume holds: `key=value` lines for the host
 
+MFL067 B: the spend ledgers with a cap (`gpu-ledger/`, `bench/runs/`) are a folder of the host, bind-mounted on those
+two paths of the state (ledger.py). A backup takes them from that folder (`mdf backup --ledger /ledger`, read-only)
+with the same paths `state/gpu-ledger/...` and `state/bench/runs/...` and the same format; the two paths of the
+volume are its mount points, `apart`. Without the folder (a checkout of before `make ledger-move`) they are taken from
+the volume, as before. A restore never writes them into the volume: `mdf restore --check --ledger /ledger` compares
+the backup with a folder that is there (`ledger=same|extends|differs`), and `mdf restore --ledger-into /ledger` writes
+them into the sibling of a new folder (`make restore BACKUP=... LEDGER=new`). The empty mount points of the state
+volume are not counted by `--inspect`, by the check of the empty volumes and by the verification; a file in them is.
+
 A backup is a folder `<YYYYMMDDTHHMMSSZ>-<id of the archive>` (`...-state-<8 hex digits>` for the state alone) with
 `data/`, `state/`, `manifest.json` and `SHA256SUMS` (the format of `sha256sum -c`, written last), files 0600 and
 folders 0700. It is written as `<name>.partial` and renamed only when every file was read back and verified: a folder
@@ -60,6 +69,10 @@ TEMPORARY = ".mdf-restore.tmp"          # the one temporary name of a restore, i
 DATABASE, IDENTITY = "archive.sqlite3", "identity.json"
 DATA_TREES = ("sources", "results", "attempts")
 STATE_TREES = ("config", "gpu-ledger", "bench/runs")
+# MFL067 B: the trees of the ledger folder of the host, and the folders of the state volume that are only their mount
+# points (made empty by `admin-mounts`)
+LEDGER_TREES = ("gpu-ledger", "bench/runs")
+MOUNT_POINTS = ("gpu-ledger", "bench", "bench/runs")
 CHUNK = 1 << 20
 MAX_MANIFEST = 64 << 20
 
@@ -496,12 +509,39 @@ def data_rule(path, kind):
     return None
 
 
+def in_ledger(rel):
+    """A path of the state that belongs to the ledger folder of the host (MFL067 B)."""
+    return any(rel == tree or rel.startswith(tree + "/") for tree in LEDGER_TREES)
+
+
 def state_rule(path, kind):
-    if path in ("config", "gpu-ledger", "bench/runs") and kind == "dir":
+    """MFL067 B: of the state volume config/; gpu-ledger and bench/runs are the mount points of the ledger folder,
+    taken from that folder (`ledger_rule`): `apart`, never listed as excluded."""
+    if path == "config" and kind == "dir":
         return "take"
+    if path in LEDGER_TREES and kind == "dir":
+        return "apart"
     if path == "bench" and kind == "dir":
         return "enter"
     return None
+
+
+def state_rule_before(path, kind):
+    """Without the ledger folder (a checkout of before `make ledger-move`): the ledgers are still in the volume, and
+    a backup takes them from there, as before MFL067 B."""
+    if path in LEDGER_TREES and kind == "dir":
+        return "take"
+    return state_rule(path, kind)
+
+
+def ledger_rule(path, kind):
+    """Of the ledger folder, the two trees; its receipt, the manifest of a move and the mark of a cleaning are of the
+    folder, not of the ledgers: `apart`."""
+    if path in LEDGER_TREES and kind == "dir":
+        return "take"
+    if path == "bench" and kind == "dir":
+        return "enter"
+    return "apart"
 
 
 def folders_rule(path, kind):
@@ -527,8 +567,9 @@ def _take(writer, volume, src_fd, rule):
     return [{"volume": volume, "path": rel} for rel in excluded]
 
 
-def backup(data, state, to, where, now=None):
-    """`mdf backup` (E.1-E.2): the archive and the state into a new folder of `to`. Returns its name."""
+def backup(data, state, to, where, now=None, ledger=None):
+    """`mdf backup` (E.1-E.2): the archive and the state into a new folder of `to`; the ledgers from the folder
+    `ledger` (MFL067 B), or from the state volume without one. Returns its name."""
     now = now or datetime.now(timezone.utc)
     with open_admin(data) as (admin, identity, schema):
         name = "%s-%s" % (stamp(now), identity["id"])
@@ -546,7 +587,10 @@ def backup(data, state, to, where, now=None):
                 if copied != schema:
                     raise BackupError("the schema of the database changed during the backup")
             with _root(state, writable=True) as state_fd:
-                excluded += _take(writer, "state", state_fd, state_rule)
+                excluded += _take(writer, "state", state_fd, state_rule if ledger else state_rule_before)
+            if ledger:
+                with _root(ledger) as ledger_fd:
+                    excluded += _take(writer, "state", ledger_fd, ledger_rule)
             archive = {"id": identity["id"], "config": identity["config"], "schema": schema}
             writer.finish(_manifest(name, archive, where, writer, excluded, now))
         except BaseException:
@@ -720,6 +764,8 @@ def inspect(volume, root):
     temporary name of a restore is not counted: it is a marker a crash left half-written, before any other file."""
     with _root(root) as fd:
         names = _entries(fd)
+        if volume == "state":
+            names = [name for name in names if not _mount_point_only(fd, name)]
         lines = ["entries=%d" % sum(1 for name in names if name != TEMPORARY)]
         if volume == "data":
             if PENDING in names:
@@ -740,9 +786,32 @@ def inspect(volume, root):
         return lines
 
 
-def _volume_files(root_fd, skip=()):
+def _mount_point_only(root_fd, name):
+    """MFL067 B: an entry of the root of the state volume that is only the empty mount points of the ledger folder
+    (`gpu-ledger/` empty, `bench/` with nothing but an empty `runs/`)."""
+    if name not in ("gpu-ledger", "bench") or _kind(root_fd, name, name) != "dir":
+        return False
+    inside = _entries(root_fd, name)
+    if name == "gpu-ledger" or not inside:
+        return not inside
+    if inside != ["runs"]:
+        return False
+    fd = _open_dir(root_fd, name)
+    try:
+        if _kind(fd, "runs", "bench/runs") != "dir":
+            return False
+    finally:
+        os.close(fd)
+    return not _entries(root_fd, "bench/runs")
+
+
+def _volume_files(root_fd, skip=(), mounts=False):
+    """The files and folders of a volume; with `mounts` (the state volume, MFL067 B) the empty mount points of the
+    ledger folder are not counted, and a file in them is."""
     files, folders = [], []
     _tree(root_fd, "", files, folders)
+    if mounts:
+        folders = [rel for rel in folders if rel not in MOUNT_POINTS]
     return [rel for rel in files if rel not in skip], folders
 
 
@@ -762,6 +831,9 @@ def restore(backup_path, data, state, restore_id, found_empty):
     empty = [v for v in found_empty.split(",") if v] if isinstance(found_empty, str) else []
     if not empty or any(v not in VOLUMES for v in empty) or len(set(empty)) != len(empty):
         raise BackupError("--found-empty is a list of data and state")
+    # MFL067 B: the ledgers of the backup go to the ledger folder of the host (`--ledger-into`), never into the volume
+    files = {key: entry for key, entry in files.items() if not (key[0] == "state" and in_ledger(key[1]))}
+    folders = {key for key in folders if not (key[0] == "state" and in_ledger(key[1]))}
     with _root(backup_path) as src_fd, _root(data, writable=True) as data_fd, _root(state, writable=True) as state_fd:
         roots = {"data": data_fd, "state": state_fd}
         marker = None
@@ -775,7 +847,7 @@ def restore(backup_path, data, state, restore_id, found_empty):
             # a marker that a crash left half-written under its temporary name (nothing else was written yet)
             if _exists(data_fd, TEMPORARY) and _kind(data_fd, TEMPORARY, TEMPORARY) == "file":
                 os.unlink(TEMPORARY, dir_fd=data_fd)
-            held = {v: _volume_files(roots[v]) for v in VOLUMES}
+            held = {v: _volume_files(roots[v], mounts=v == "state") for v in VOLUMES}
             if any(held[v][0] or held[v][1] for v in VOLUMES):
                 want = {v: sorted(rel for (vol, rel) in files if vol == v) for v in VOLUMES}
                 if all(sorted(held[v][0]) == want[v] for v in VOLUMES):
@@ -808,9 +880,10 @@ def restore(backup_path, data, state, restore_id, found_empty):
 
 
 def _verify(roots, files, folders, skip=()):
-    """Every file of each volume is a file of the backup with its hash, and every file of the backup is there."""
+    """Every file of each volume is a file of the backup with its hash, and every file of the backup is there (the
+    ledgers apart, MFL067 B: the empty mount points of the state are allowed, a file in them is not)."""
     for volume in VOLUMES:
-        found, dirs = _volume_files(roots[volume], skip if volume == "data" else ())
+        found, dirs = _volume_files(roots[volume], skip if volume == "data" else (), mounts=volume == "state")
         want = {rel for (v, rel) in files if v == volume}
         if set(found) != want:
             raise BackupError("the %s volume does not hold exactly the files of the backup" % volume)
@@ -828,10 +901,81 @@ def _verify(roots, files, folders, skip=()):
 
 
 def _outcome(doc, how):
-    state = sum(1 for f in doc["files"] if f["volume"] == "state")
+    ledgers = sum(1 for f in doc["files"] if f["volume"] == "state" and in_ledger(f["path"]))
+    state = sum(1 for f in doc["files"] if f["volume"] == "state") - ledgers
     data = sum(1 for f in doc["files"] if f["volume"] == "data")
-    return "state: %d files %s; data: %s" % (state, how, ("%d files" % data) if data else
-                                                 "none (a new archive at the first start)")
+    text = "state: %d files %s; data: %s" % (state, how, ("%d files" % data) if data else
+                                             "none (a new archive at the first start)")
+    return text + ("; the spend ledgers: %d files, for the ledger folder of the host" % ledgers if ledgers else "")
+
+
+# --- the ledgers of a backup and the ledger folder of the host (MFL067 B) ----------------------------------------
+
+def ledger_files(files):
+    """The ledgers of a backup ({path under the state: entry})."""
+    return {rel: entry for (volume, rel), entry in files.items() if volume == "state" and in_ledger(rel)}
+
+
+def ledger_summary(files):
+    """`mdf restore --check`: the spend ledgers of the backup, their count and their fingerprint (the formula of
+    ledger.py), which the host checks against the folder made from the backup (`make restore ... LEDGER=new`)."""
+    from . import ledger as lg
+    want = {rel: (entry["sha256"], entry["bytes"]) for rel, entry in ledger_files(files).items()}
+    return ["ledger_files=%d" % len(want), "ledger_fingerprint=%s" % lg.fingerprint(want)]
+
+
+def compare_ledger(files, ledger):
+    """`mdf restore --check --ledger`: the ledger folder that is there against the backup. `same`: every file of the
+    backup is in the folder with its hash; `extends`: the same, save `spend.jsonl*` of which the backup is the first
+    bytes; `differs` otherwise (a file missing or changed, a receipt of a volume `volumes/<preset>.json` that differs,
+    E15). Files of the folder the backup does not have are allowed. Returns the lines for the host."""
+    from . import ledger as lg
+    outcome, differ = "same", []
+    with _root(ledger) as fd:
+        for rel, entry in sorted(ledger_files(files).items(), key=lambda kv: kv[0].encode("utf-8")):
+            if not _exists(fd, rel):
+                differ.append(rel)
+                continue
+            digest, size, _ = _read(fd, rel)
+            if (digest, size) == (entry["sha256"], entry["bytes"]):
+                continue
+            if lg.is_spend(rel) and size > entry["bytes"] and lg._prefix(fd, rel, entry["bytes"]) == entry["sha256"]:
+                outcome = "extends"
+                continue
+            differ.append(rel)
+    if differ:
+        outcome = "differs"
+    return ["ledger=%s" % outcome] + ["ledger_differs=%s" % rel for rel in differ[:20]]
+
+
+def restore_ledger_into(backup_path, into, restore_id):
+    """`mdf restore --ledger-into`: the ledgers of the backup written into the sibling of a new ledger folder (the host
+    publishes it): files 0600, folders 0700 with the empty ones, bench/runs always (E9), verified, synced, the receipt
+    `made=restored` last. Returns the lines for the host."""
+    from . import ledger as lg
+    if not RESTORE_ID_RE.match(restore_id or ""):
+        raise BackupError("--restore-id is not the identifier of a restore (<name>:<sha256 of the manifest>)")
+    doc, sha, files, folders = read_backup(backup_path)
+    if "%s:%s" % (doc["name"], sha) != restore_id:
+        raise BackupError("the backup is not the one of the receipt (%s): it changed, or it is another one"
+                          % restore_id.split(":")[0])
+    want = {rel: (entry["sha256"], entry["bytes"]) for rel, entry in ledger_files(files).items()}
+    dirs = {rel for (volume, rel) in folders if volume == "state" and in_ledger(rel)} | set(lg.TREES)
+    for rel in want:
+        parts = rel.split("/")
+        dirs.update("/".join(parts[:n]) for n in range(2 if rel.startswith("bench/") else 1, len(parts)))
+    lg.empty_staging(into)
+    with _root(backup_path) as src_fd, _root(into, writable=True) as dst:
+        lg.make_trees(dst, dirs)
+        for rel in sorted(want, key=lambda r: r.encode("utf-8")):
+            found = _copy(src_fd, "state/" + rel, dst, rel)
+            if found[:2] != want[rel]:
+                raise BackupError("state/%s changed in the backup while it was restored" % rel)
+        lg.check_copy(dst, want, dirs, "the backup")
+        lg.sync_all(dst, want, dirs)
+        lg.write_receipt(dst, "restored", restore_id, want)
+        os.fsync(dst)
+    return ["files=%d" % len(want), "fingerprint=%s" % lg.fingerprint(want)]
 
 
 # --- the command line ------------------------------------------------------------------------------------------
@@ -851,7 +995,7 @@ def _command(args):
     try:
         if args.command == "backup":
             where = origin(args.origin_daemon, args.origin_context, args.origin_project)
-            print("name=%s" % backup(args.data, args.state, args.to, where))
+            print("name=%s" % backup(args.data, args.state, args.to, where, ledger=args.ledger))
         elif args.command == "backup-folders":
             where = origin(args.origin_daemon, args.origin_context, args.origin_project)
             print("name=%s" % backup_folders(args.from_state, args.to, where))
@@ -861,8 +1005,11 @@ def _command(args):
             print("restore: --from DIR, or --inspect data|state", file=sys.stderr)
             return 2
         elif args.check:
-            doc, sha, _, _ = read_backup(args.source)
-            print("\n".join(summary(doc, sha)))
+            doc, sha, files, _ = read_backup(args.source)
+            print("\n".join(summary(doc, sha) + ledger_summary(files)
+                            + (compare_ledger(files, args.ledger) if args.ledger else [])))
+        elif args.ledger_into:
+            print("\n".join(restore_ledger_into(args.source, args.ledger_into, args.restore_id)))
         else:
             print(restore(args.source, args.data, args.state, args.restore_id, args.found_empty))
         return 0

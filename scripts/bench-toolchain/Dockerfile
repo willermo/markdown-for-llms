@@ -2,13 +2,13 @@
 # Reference toolchain of `mdf bench`: the tools of the derivations, of the D06 projection and of the
 # self-check (pandoc, poppler, qpdf, Ghostscript, DjVuLibre, LibreOffice), never the measured
 # conversion. Built only by `mdf bench prepare --toolchain`, which verifies this directory against
-# markdown_for_llms/bench/data/toolchain.json first. Every input is pinned by digest or SHA-256:
+# markdown_for_llms/engine/data/toolchain.json first. Every input is pinned by digest or SHA-256:
 # the base image, a Debian snapshot, the pixi release, the conda-forge lock (pixi.lock), the
 # DjVuLibre 3.5.30 source tarball (it reports itself as 3.5.29) and the LibreOffice 26.8.3.1 debs
 # of the permanent archive. The bench runs the tools with `--network none`, a read-only root, no
 # capabilities and the caller's user (markdown_for_llms/bench/tools.py).
-ARG BASE=debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
-ARG SNAPSHOT=20261113T000000Z
+ARG BASE=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+ARG SNAPSHOT=20261221T000000Z
 
 FROM ${BASE} AS apt
 ARG SNAPSHOT
@@ -24,7 +24,7 @@ ADD --checksum=sha256:6d2a576bde0a7b26533a068fec0aea6e4ee21c36668efc1dc73fce9011
 RUN tar -xzf /tmp/pixi.tar.gz -C /usr/local/bin pixi
 WORKDIR /opt/toolchain
 COPY pixi.toml pixi.lock ./
-RUN PIXI_CACHE_DIR=/tmp/pixi-cache PIXI_NO_UPDATE_CHECK=1 pixi install --frozen && rm -rf /tmp/pixi-cache
+RUN PIXI_CACHE_DIR=/tmp/pixi-cache PIXI_NO_UPDATE_CHECK=1 pixi install --locked && rm -rf /tmp/pixi-cache
 ADD --checksum=sha256:ee5e457d4cfebe566f94b99e5e3d3cc7f5c79ddb741c2ac2ba2e456f00329644 \
     https://downloads.sourceforge.net/project/djvu/DjVuLibre/3.5.30/djvulibre-3.5.30.tar.gz /tmp/djvulibre.tar.gz
 RUN mkdir /tmp/djvu && tar -xzf /tmp/djvulibre.tar.gz -C /tmp/djvu --strip-components=1 && cd /tmp/djvu \

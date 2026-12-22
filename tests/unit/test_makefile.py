@@ -19,6 +19,13 @@ Docker daemon and the two volumes (`daemon_receipt check` in BOUND and DRIVERS_R
 before any build and makes the missing volumes with `init`, line 1a; `make bind-daemon` takes `CONFIRM=new` or the ID of
 the receipt; `make backup`, `make restore`, `make backup-folders`, `make config-put` and `make config-get` are recipes
 of the functions of the host; `make down` and `make clean` go on with the old lines of the env file, and say so.
+
+MFL067 B (App. A, Q2; U4): the recipes that mount the ledger folder check it and run the second wall, each in one
+place: `MOUNTED` (`ledger_wall full`) for `restart`, `MOUNTED_FREQUENT` (`ledger_wall frequent`) for `bench`,
+`DRIVERS_READY` (frequent) for the drivers; `prepare` delegates its checks to scripts/prepare-toolchain.sh, which makes
+them itself (frequent); `make up` has an order of its own (the folder before the receipt, `admin-mounts` after
+`init`, then the new folder or the wall, full); `make server-*` run with `SERVING`, which asks for no ledger; `LEDGER`
+comes from the command line alone; `ledger-move` and `ledger-clean-volume` are recipes of the functions of the host.
 """
 import json
 import os
@@ -54,7 +61,8 @@ class MakefileTests(unittest.TestCase):
     def test_the_commands_of_the_product_exist_and_are_listed(self):
         for target in ("up", "down", "restart", "rebuild", "status", "logs", "prepare", "install-cli", "bench", "clean",
                        "clean-archive", "test", "check", "test-components", "images", "help", "bind-daemon",
-                       "backup", "restore", "backup-folders", "config-put", "config-get"):
+                       "backup", "restore", "backup-folders", "config-put", "config-get", "ledger-move",
+                       "ledger-clean-volume"):
             with self.subTest(target=target):
                 self.assertRegex(TEXT, r"(?m)^%s:.*## \S" % re.escape(target))
         phony = re.search(r"^\.PHONY:(.*)$", TEXT, re.M).group(1).split()
@@ -161,10 +169,11 @@ class MakefileTests(unittest.TestCase):
         self.assertLess(body.index("env_state"), body.index("compose_environment"))
         # the steps, in order: host, env file, the receipt of the daemon (MFL053), the builder, images, access as the
         # launcher, the volumes (init, line 1a), settings, prepare, services
-        marks = ["docker_host_check", "env_state", "compose_environment", "daemon_receipt up",
+        marks = ["docker_host_check", "env_state", "compose_environment", "ledger_check", "daemon_receipt up",
                  'mdf_builder=$$(docker_builder "$(BUILDER_GIVEN)");', "--target engine", "markdown_for_llms.launcher check",
-                 "$(COMPOSE) run --rm --no-deps -T init > /dev/null", "volumes_made ||",
-                 "$(GATE) 2> /dev/null) ||", "prepare ENV=", "$(COMPOSE) up -d --no-build"]
+                 "$(COMPOSE) run --rm --no-deps -T init > /dev/null", "volumes_made ||", "admin_run admin-mounts",
+                 "ledger_new_run ||", "ledger_wall full ||", "$(GATE) 2> /dev/null) ||", "prepare ENV=",
+                 "$(COMPOSE) up -d --no-build"]
         positions = [body.index(mark) for mark in marks]
         self.assertEqual(positions, sorted(positions))
 
@@ -237,10 +246,15 @@ class MakefileTests(unittest.TestCase):
 class DaemonAndBuilderTests(unittest.TestCase):
     """The receipt of the daemon of the archive (MFL053), the builder of the context and the identity, in the recipes."""
 
-    BOUND_TARGETS = ("prepare", "restart", "status", "bench", "gpu-prepare", "gpu-up", "rebuild")
+    # MFL067 B: `restart` and `bench` mount the ledger folder (MOUNTED, MOUNTED_FREQUENT); `prepare` delegates its
+    # checks to scripts/prepare-toolchain.sh (one place, Q2)
+    BOUND_TARGETS = ("status", "gpu-prepare", "gpu-up", "rebuild")
+    MOUNTED_TARGETS = {"restart": "$(MOUNTED)", "bench": "$(MOUNTED_FREQUENT)"}
     # the recipes of the functions of the host: each checks the receipt itself, in its own mode (App. C.2)
     HOST_TARGETS = {"backup": 'backup_run "$(BUILDER_GIVEN)"',
-                    "restore": 'restore_run "$(call GIVEN,BACKUP)" "$(BUILDER_GIVEN)"',
+                    "restore": 'restore_run "$(call GIVEN,BACKUP)" "$(BUILDER_GIVEN)" "$(call GIVEN,LEDGER)"',
+                    "ledger-move": 'ledger_move_run "$(BUILDER_GIVEN)"',
+                    "ledger-clean-volume": 'ledger_clean_volume_run "$(call GIVEN,CONFIRM)" "$(BUILDER_GIVEN)"',
                     "backup-folders": 'backup_folders_run "$(call GIVEN,STATE)" "$(BUILDER_GIVEN)"',
                     "config-put": 'config_put "$(call GIVEN,FILE)" "$(BUILDER_GIVEN)"',
                     "config-get": 'config_get "$(call GIVEN,NAME)" "$(call GIVEN,OUT)" "$(BUILDER_GIVEN)"',
@@ -256,6 +270,16 @@ class DaemonAndBuilderTests(unittest.TestCase):
                 body = recipe(target)
                 self.assertTrue(body.lstrip().startswith("@$(BOUND);"), body)
                 self.assertNotIn("$(PRODUCT)", body)
+        self.assertEqual(variable("MOUNTED"), "$(BOUND); ledger_check; ledger_wall full")
+        self.assertEqual(variable("MOUNTED_FREQUENT"), "$(BOUND); ledger_check; ledger_wall frequent")
+        for target, start in self.MOUNTED_TARGETS.items():
+            with self.subTest(target=target):
+                body = recipe(target)
+                self.assertTrue(body.lstrip().startswith("@%s;" % start), body)
+                self.assertNotIn("$(PRODUCT)", body)
+        prepare = recipe("prepare")
+        self.assertTrue(prepare.lstrip().startswith("@$(PRODUCT);"), prepare)
+        self.assertLess(prepare.index("scripts/prepare-toolchain.sh"), prepare.index("cli mdf prepare --weights"))
         for target, call in self.HOST_TARGETS.items():
             with self.subTest(target=target):
                 self.assertEqual(recipe(target).strip(), "@$(PRODUCT); " + call)
@@ -266,13 +290,52 @@ class DaemonAndBuilderTests(unittest.TestCase):
         self.assertLess(up.index("daemon_receipt up"), up.index("$(BUILD)"))
         self.assertNotIn("mkdir", up)
         ready = variable("DRIVERS_READY")
-        self.assertIn('compose_environment "$(ENV)"; daemon_receipt check; gpu_drivers_ready', ready)
+        self.assertIn('compose_environment "$(ENV)"; daemon_receipt check; ledger_check; ledger_wall frequent; '
+                      'gpu_drivers_ready', ready)
         for target in self.FREE_TARGETS:
             with self.subTest(target=target):
                 self.assertNotIn("daemon_receipt", recipe(target))
                 self.assertNotIn("$(BOUND)", recipe(target))
         self.assertNotIn("daemon_binding", TEXT)
         self.assertNotIn("archive_folders", TEXT)
+
+    def test_the_ledger_folder_in_the_recipes(self):
+        """MFL067 B (App. A, Q2): each check of the ledger folder in one place; `full` where the volume is always
+        read, `frequent` where a worker running with the binds of the folder is trusted."""
+        targets = re.findall(r"(?m)^([a-z][a-z-]*):", TEXT)
+        self.assertEqual(variable("SERVING"), 'set -eu; . scripts/env-preflight.sh; compose_environment "$(ENV)" server')
+        self.assertEqual([t for t in targets if "$(SERVING)" in recipe(t)], ["server-prepare", "server-up", "server-down"])
+        for target in ("server-prepare", "server-up", "server-down"):
+            self.assertNotIn("$(PRODUCT)", recipe(target))
+        # LEDGER from the command line alone, in the two recipes that make a folder
+        self.assertNotRegex(TEXT, r"(?m)^LEDGER\s*[:?]?=")
+        self.assertEqual([t for t in targets if "LEDGER" in recipe(t)], ["up", "restore"])
+        self.assertIn('case "$(call GIVEN,LEDGER)" in', recipe("up"))
+        # the callers of the wall, by mode
+        self.assertEqual([t for t in targets if "ledger_wall full" in recipe(t)], ["up"])
+        code = "\n".join(line for line in TEXT.splitlines() if not line.startswith("#"))
+        self.assertEqual(code.count("ledger_wall full"), 2)              # up, and MOUNTED (restart)
+        self.assertEqual(code.count("ledger_wall frequent"), 2)          # MOUNTED_FREQUENT (bench), DRIVERS_READY
+        preflight = (ROOT / "scripts" / "env-preflight.sh").read_text()
+        self.assertIn("    ledger_wall full nomounts || return 1\n", preflight)      # backup_run
+        self.assertNotRegex(preflight, r"(?m)^\s+ledger_wall frequent")
+        prepare = (ROOT / "scripts" / "prepare-toolchain.sh").read_text()
+        steps = ('compose_environment "$env_file"\n', "daemon_receipt check\n", "ledger_check\n", "ledger_wall frequent\n",
+                 "builder=$(docker_builder")
+        order = [prepare.index(step) for step in steps]
+        self.assertEqual(order, sorted(order))
+        wrapper = (ROOT / "bin" / "mdf").read_text()
+        self.assertIn("ledger_check 2>&1 && ledger_wall frequent 2>&1", wrapper)
+        self.assertLess(wrapper.index("daemon_receipt check 2>&1"), wrapper.index("ledger_wall frequent"))
+        self.assertLess(wrapper.index("ledger_wall frequent"), wrapper.index("exec $compose run"))
+        # `make up`: the folder before the receipt and any build; the mount points after init; then the new folder or
+        # the wall, before the settings and the services
+        up = recipe("up")
+        self.assertLess(up.index("ledger_check"), up.index("daemon_receipt up"))
+        self.assertLess(up.index("volumes_made"), up.index("admin_run admin-mounts"))
+        self.assertLess(up.index("admin_run admin-mounts"), up.index("ledger_new_run"))
+        self.assertLess(up.index("ledger_wall full"), up.index("$(GATE)"))
+        self.assertEqual(up.count("ledger_check"), 2)                    # the two arms of LEDGER, one runs
 
     def test_down_and_clean_go_on_with_the_old_lines_of_the_env_file(self):
         """E4: they say it and go on; every other recipe of the product stops on them (`compose_environment`)."""

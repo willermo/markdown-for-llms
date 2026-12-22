@@ -117,8 +117,10 @@ done
 # the configuration of the product itself, as compose reads the files of the tree under test, with the defaults of
 # an env file that is not there (the env file of the user is never looked at by a check): what
 # tests/unit/test_compose_config.py judges; also the profile `gpu` and the remote server (MFL051 B), the latter with
-# an address of the documentation range (192.0.2.0/24) and paths that do not exist: it is only read, never started
+# an address of the documentation range (192.0.2.0/24) and paths that do not exist: it is only read, never started.
+# The ledger folder (MFL067 B, E8) is a path that is never there: a check never names the real one
 ( unset MDF_COMPOSE_ENGINE_IMAGE MDF_COMPOSE_DEV_IMAGE
+  MDF_COMPOSE_LEDGER_DIR=/nonexistent/mdf-check-ledger; export MDF_COMPOSE_LEDGER_DIR
   cd "$src" && . scripts/env-preflight.sh && compose_environment "$out/absent/.env" \
   && docker compose --env-file /dev/null --profile tools config --format json > "$out/proof/compose-product.json" \
   && docker compose --env-file /dev/null -f compose.yaml -f compose.public.yaml --profile tools config --format json \
