@@ -91,6 +91,8 @@ class TestMetrics(support.ComponentCase):
 
 @unittest.skipUnless(support.available(), support.REASON)
 class TestMemoryLimit(support.ComponentCase):
+    ATTEMPTS = 5                                            # of the test with a possible second victim of the kernel
+
     def test_a_child_over_its_cap_is_memory_limit(self):
         outcome, _ = self.probe(steps=[{"do": "allocate", "mib": 400}], limits={"memory_mib": 128})
         self.assertEqual(outcome.cause, "memory")
@@ -112,15 +114,30 @@ class TestMemoryLimit(support.ComponentCase):
     def test_a_subprocess_killed_for_memory_while_pid_1_and_the_command_live(self):
         """The assumption of the plan (risk 4): what Docker reports when the kernel kills a subprocess and the
         command goes on and exits 0. Whatever `OOMKilled` says, the OOM kill counted by the supervisor makes the
-        outcome `memory_limit`."""
-        outcome, report = self.probe(steps=[{"do": "child_allocate", "mib": 400}, {"do": "sleep", "seconds": 0.8}],
-                                     limits={"memory_mib": 128})
-        self.assertEqual(self.step_result(report, "child_allocate"), {"signal": 9, "exit": None})
-        self.assertEqual(outcome.exit, 0)
-        self.assertGreaterEqual(outcome.metrics["oom_kill"], 1)
-        self.assertEqual(outcome.cause, "memory")
-        observe("a subprocess is killed for memory, the command exits 0 (risk 4)", exit=outcome.exit,
-                oom_killed=outcome.oom_killed, oom_kill_metric=outcome.metrics["oom_kill"])
+        outcome `memory_limit`.
+
+        The kernel may take a second victim in the same second, the command or the supervisor, right after the
+        subprocess: the step then stays `started` and the exit is 137. The outcome is `memory_limit` all the same,
+        checked at every attempt; only that case is tried again, in a new container, up to `ATTEMPTS` times."""
+        for attempt in range(1, self.ATTEMPTS + 1):
+            outcome, report = self.probe(steps=[{"do": "child_allocate", "mib": 400}, {"do": "sleep", "seconds": 0.8}],
+                                         limits={"memory_mib": 128})
+            self.assertEqual(outcome.cause, "memory")
+            self.assertEqual(containers.error_of(outcome, "probe").code, Code.MEMORY_LIMIT)
+            result = self.step_result(report, "child_allocate")
+            if result == "started" and outcome.exit == 137:
+                observe("a second victim: the kernel killed the command or the supervisor after the subprocess",
+                        attempt=attempt, exit=outcome.exit, oom_killed=outcome.oom_killed,
+                        oom_kill_metric=outcome.metrics.get("oom_kill"))
+                continue
+            self.assertEqual(result, {"signal": 9, "exit": None})
+            self.assertEqual(outcome.exit, 0)
+            self.assertGreaterEqual(outcome.metrics["oom_kill"], 1)
+            observe("a subprocess is killed for memory, the command exits 0 (risk 4)", exit=outcome.exit,
+                    oom_killed=outcome.oom_killed, oom_kill_metric=outcome.metrics["oom_kill"])
+            return
+        self.fail("the kernel took a second victim in %d attempts of %d: the case of a subprocess killed alone was "
+                  "never seen" % (self.ATTEMPTS, self.ATTEMPTS))
 
     def test_the_peak_of_a_child_killed_with_its_container_may_be_missing_and_the_code_is_there(self):
         """A child the launcher kills from outside: the supervisor dies with it, so the last sample may be missing;
