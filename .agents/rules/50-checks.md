@@ -1,0 +1,32 @@
+---
+trigger: model_decision
+description: Read before running, selecting, saving or reporting tests or the full check, as author or reviewer, before cleaning evidence, and before changing tests/ or the check scripts.
+---
+
+# Tests, full check and evidence
+
+Completes "Verification" and "Project waivers" of `AGENTS.md`, whose sentences apply too. A title between quotes below is a section of `AGENTS.md`.
+
+- Run checks proportionate to the change, keeping unit tests, integration tests and real benchmarks separate. For conversions, verify text, formulas, assets and order, not only the presence of files or metadata (skill `verify-conversion-fidelity`).
+- The package runs from images built from the checkout: the launcher starts the children from the image it runs from, and a check compares the code of the wheel, of the test environment, of the launcher and of a child, with the build inputs and the dependencies of the engine image (the payload gate), before any suite. The host venv, when present, is for convenience only: it runs no child of the engine. Procedure in `docs/how-to/uv-environment.md`.
+- Fast suite, the check of the development cycle: `make test`. It builds the images from the working tree and runs, in a container without network, the installation preflight of the full check (O, P, S, B, the installation of the canonical wheel with a RECORD check, I, F, the payload gate) and then the suite of `tests/` with its receipts, through a launcher of its own. The selected suite is not a full acceptance test, and historical legacy results do not transfer to new code. Do not install or download anything to repair a failed collection.
+- Repository hygiene guard: `tests/unit/test_repository_hygiene.py` (no personal home paths and no global IP addresses in tracked files, local pointer files untracked) runs in the fast suite; for documentation-only changes run it alone with `make test TESTS="--noconftest -p no:cacheprovider tests/unit/test_repository_hygiene.py"`.
+- Full check: `make check`. On the host it stops on a dirty tree, clones `HEAD` into a directory of its own under `.cache/full-check/`, writes the compose configuration of every profile to its evidence, builds the images from the clone of `HEAD` with the capped builder, reserves the container of the check by creating it and only then starts a launcher of its own; then `scripts/full-check.sh` runs on the clone in a container without network and with a memory cap (`MDF_COMPOSE_CHECK_MEMORY`, default 12g): the installation preflight (O, P, S, B, the installation of the canonical wheel with a RECORD check, I, F), the payload gate (C), the preconditions X (the toolchain image, through the launcher) and W (the 18 weight files of the Marker route in the models volume, against `markdown_for_llms/engine/data/weights.json`), then the fast suite with the bench JUnit guard (`scripts/bench_junit_guard.py`: at least one bench test and one engine test run, none skipped). Then, as a step of the same gate, it runs `make test-components`: the tests of `tests/container` against real containers, which need a driver with the Docker socket that the container of the check never has; `make check` is green only when both are. No lint. Linux x86_64 only. Its evidence goes to `.cache/full-check/` (ignored by git), in a directory mounted inside the clone, and it exits nonzero when a step or a suite fails.
+- The full check runs on the commit handed to the diff review and again before the merge, with a clean tree; a selected run never stands for it in a report. The author saves its output and reports the file's path and SHA256:
+
+  ```bash
+  mkdir -p temp/<run>/checks
+  f=temp/<run>/checks/full-check-$(git rev-parse --short HEAD).txt
+  { git rev-parse HEAD; git status --short; make check; echo "exit $?"; } > "$f" 2>&1
+  sha256sum "$f"
+  ```
+
+  One reviewer per review round, named by the supervision, reruns it on the same commit and reports the result next to the author's; the other reads the saved output, runs only the tests their findings need and never calls green a check they did not run. A different hash, a tracked file in `git status --short`, or a missing or incomplete output reopens the gate; a fix round repeats this on the new commit.
+- One full check at a time on a Docker daemon: its container has a fixed name and is created before anything else of the check starts, so a second `make check` stops there, from any checkout, and removes only what it made. Each check has its own clone, images, launcher and volumes; it does not touch the containers of the product. With two daemons on one machine, one at a time on the machine: look at `docker ps` of each context first.
+- Memory caps: every container of the product, of the tests and of the bench has a memory cap without swap, and every image is built with the capped builder. `scripts/run-capped.sh NAME MAX_MEMORY -- COMMAND` stays for long commands on the host (Linux with a systemd user manager).
+- For documentation-only changes: local links, consistency of statuses and `git diff --check`. Report what was verified and what remains unverified.
+- Prefer the decisive minimal proof and the diagnosis of a recurring cause to large test matrices or repeated evidence bundles. Do not duplicate archives at every round: raw evidence stays in `temp/<run>/` and is cleaned selectively, only after the run's validation and after checking that nothing still active depends on it.
+
+## The waiver on the wheel under test, in full
+
+- The full check installs the wheel under test into its development environment with `uv pip install --offline --no-deps --no-build` (`scripts/full-check.sh`; the same step in `docs/how-to/uv-environment.md`), not with `uv sync --locked` ("Dependencies and versions"). Reason: that wheel is built by the check after the checkout (step B) and identified by it, so it cannot be an input of the lock of the commit it is built from. It is not a general waiver to install the project with pip: the dependencies of that environment come from `uv sync --locked`, and the images install the project with `uv sync --locked --no-editable`. Alternative: none that keeps step I intact, which proves that what is installed is that wheel (its URI, its digest and every byte); a targeted variant that accepts an installation from the directory, not editable, with the byte-for-byte comparison kept, was set aside because it changes the provenance invariant of the full check: it would test a build of the tree, no longer the wheel. Decided by the maintainer on 2026-12-20.

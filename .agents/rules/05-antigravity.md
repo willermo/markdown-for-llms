@@ -6,7 +6,7 @@ trigger: always_on
 
 These rules apply to the Antigravity agent (Antigravity IDE, VS Code extension, app, `agy`). Other tools ignore this file.
 
-- `AGENTS.md` is the shared governance of this repository: read it as your primary instructions.
+- `AGENTS.md` is the shared governance of this repository: read it as your primary instructions. Your context holds only about its first 24,000 bytes, closed by a `<truncated N bytes>` note: when you see that note, before any other step, planning and reviews included, open `AGENTS.md` with the file tool and read from the last line you can see to the end. The missing part holds binding rules.
 - Approving an implementation plan in the Antigravity interface is **not** authorization to implement. Only the exact formula `AUTORIZZATO A IMPLEMENTARE.`, written by the maintainer in the conversation, authorizes implementation.
 - Do not spawn sub-agents, background tasks or `branch`/worktree workspace modes unless the prompt or the approved plan declares them.
 - Procedures are skills in `.agents/skills/`. There are no workflows in this repository.
